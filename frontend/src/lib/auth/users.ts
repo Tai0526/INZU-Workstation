@@ -127,7 +127,10 @@ export const usersStore = {
   byId: (id: string): AppUser | undefined => loadUsers().find((u) => u.id === id),
 
   authenticate(username: string, password: string): { ok: true; user: AppUser } | { ok: false; reason: string } {
-    const u = loadUsers().find((x) => x.username.toLowerCase() === username.trim().toLowerCase())
+    // The login form is email-only (Supabase mode), so local mode accepts the
+    // account's email as well as its username.
+    const id = username.trim().toLowerCase()
+    const u = loadUsers().find((x) => x.username.toLowerCase() === id || (x.email ?? '').toLowerCase() === id)
     if (!u) return { ok: false, reason: 'No account with that username.' }
     if (u.password !== password) return { ok: false, reason: 'Incorrect password.' }
     if (!u.active) return { ok: false, reason: 'This account is deactivated. Contact the administrator.' }

@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { Plus, Pencil, Trash2, Download, FileText, ArrowRight, Bus, Clock, Check, MapPin, X } from 'lucide-react'
+import { Plus, Pencil, Trash2, Download, FileText, ArrowRight, Bus, Clock, Check, MapPin, X, Search } from 'lucide-react'
 import clsx from 'clsx'
 import { useAuth } from '@/auth/AuthContext'
 import { ROLES, BRANCHES, type BranchCode } from '@/lib/roles'
@@ -21,6 +21,12 @@ const tomorrowISO = () => { const d = new Date(); d.setDate(d.getDate() + 1); re
 const prettyDate = (s: string) => { const d = new Date(`${s}T00:00:00`); return isNaN(d.getTime()) ? s : d.toLocaleDateString('en', { weekday: 'short', day: 'numeric', month: 'short' }) }
 const inputCls = 'w-full rounded-lg border border-black/15 bg-white px-3 py-2.5 text-sm text-navy outline-none focus:border-brand'
 const cellCls = 'w-full rounded-md border border-black/15 bg-white px-2 py-1.5 text-sm text-navy outline-none focus:border-brand'
+const filterCls = 'rounded-lg border border-black/15 bg-white px-3 py-2 text-sm text-navy outline-none focus:border-brand'
+const routeOf = (t: DailyPlanTrip) => `${t.from_location} → ${t.to_location}`
+const NONE = '__none__' // filter value for "no time" / "no driver"
+const uniqSorted = (xs: string[]) => [...new Set(xs)].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+// Keep a chosen filter value selectable even on a day that doesn't have it.
+const withSelected = (opts: string[], sel: string) => (sel && sel !== NONE && !opts.includes(sel) ? [sel, ...opts] : opts)
 
 // Make a row's two ends consistent with its type (the Main Mine Gate end auto-fills).
 function withGate(row: DraftRow, t: TripType): DraftRow {
@@ -60,8 +66,43 @@ export default function DailyPlan() {
     () => plan.filter((t) => t.branch === branch && t.date === date).sort((a, b) => (a.departure_time || '').localeCompare(b.departure_time || '')),
     [plan, branch, date],
   )
-  const pickups = trips.filter((t) => t.trip_type !== 'knockoff')
-  const knockoffs = trips.filter((t) => t.trip_type === 'knockoff')
+
+  // Find a trip: free-text search + Time / Type / Bus / Route / Driver filters.
+  const [q, setQ] = useState('')
+  const [fTime, setFTime] = useState('')
+  const [fType, setFType] = useState<'' | TripType>('')
+  const [fBus, setFBus] = useState('')
+  const [fRoute, setFRoute] = useState('')
+  const [fDriver, setFDriver] = useState('')
+  const filtering = !!(q.trim() || fTime || fType || fBus || fRoute || fDriver)
+  function clearFilters() { setQ(''); setFTime(''); setFType(''); setFBus(''); setFRoute(''); setFDriver('') }
+
+  const timeOpts = withSelected(uniqSorted(trips.map((t) => t.departure_time).filter(Boolean)), fTime)
+  const busOpts = withSelected(uniqSorted(trips.map((t) => t.fleet_no).filter(Boolean)), fBus)
+  const routeOpts = withSelected(uniqSorted(trips.map(routeOf)), fRoute)
+  const driverOpts = withSelected(uniqSorted(trips.map((t) => t.driver_name).filter(Boolean)), fDriver)
+  const hasNoTime = trips.some((t) => !t.departure_time)
+  const hasNoDriver = trips.some((t) => !t.driver_name)
+
+  const shown = useMemo(() => {
+    const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    return trips.filter((t) => {
+      if (fTime && (fTime === NONE ? !!t.departure_time : t.departure_time !== fTime)) return false
+      if (fType && t.trip_type !== fType) return false
+      if (fBus && t.fleet_no !== fBus) return false
+      if (fRoute && routeOf(t) !== fRoute) return false
+      if (fDriver && (fDriver === NONE ? !!t.driver_name : t.driver_name !== fDriver)) return false
+      if (words.length) {
+        // Every word must appear somewhere in the trip, so "INZ 12 kisasa" narrows fast.
+        const hay = [t.departure_time, TRIP_LABEL[t.trip_type], t.fleet_no, t.reg_no, t.from_location, t.to_location, t.driver_name].join(' ').toLowerCase()
+        if (!words.every((w) => hay.includes(w))) return false
+      }
+      return true
+    })
+  }, [trips, q, fTime, fType, fBus, fRoute, fDriver])
+
+  const pickups = shown.filter((t) => t.trip_type !== 'knockoff')
+  const knockoffs = shown.filter((t) => t.trip_type === 'knockoff')
 
   function setRow(i: number, patch: Partial<DraftRow>) { setRows((rs) => rs.map((r, idx) => (idx === i ? { ...r, ...patch } : r))); setError('') }
   function setRowType(i: number, t: TripType) { setRows((rs) => rs.map((r, idx) => (idx === i ? withGate(r, t) : r))) }
@@ -97,7 +138,7 @@ export default function DailyPlan() {
       { heading: `Pickups (${pickups.length})`, head, rows: rowsOf(pickups) },
       { heading: `Knock-offs (${knockoffs.length})`, head, rows: rowsOf(knockoffs) },
     ]
-    downloadTablePdf({ title: `Daily Movement Plan — ${branchLabel}`, subtitle: `${date} · ${trips.length} trips`, tables, landscape: true, filename: `Daily Plan - ${branchLabel} - ${date}.pdf` })
+    downloadTablePdf({ title: `Daily Movement Plan — ${branchLabel}`, subtitle: `${date} · ${shown.length} trips${filtering ? ' (filtered)' : ''}`, tables, landscape: true, filename: `Daily Plan - ${branchLabel} - ${date}.pdf` })
   }
 
   const stat = (label: string, value: number) => (
@@ -119,12 +160,12 @@ export default function DailyPlan() {
         <button onClick={() => setDate(tomorrowISO())} className={clsx('rounded-full px-2.5 py-1 text-xs font-medium', date === tomorrowISO() ? 'bg-navy text-white' : 'border border-black/15 bg-white text-navy hover:bg-canvas')}>Tomorrow</button>
         <span className="text-sm font-medium text-navy">{prettyDate(date)}</span>
         <div className="ml-auto flex gap-2">
-          <Button variant="secondary" onClick={() => exportDailyPlan(trips, branchLabel)} disabled={trips.length === 0}><Download size={15} /> Excel</Button>
-          <Button variant="secondary" onClick={exportPdf} disabled={trips.length === 0}><FileText size={15} /> PDF</Button>
+          <Button variant="secondary" onClick={() => exportDailyPlan(shown, branchLabel)} disabled={shown.length === 0}><Download size={15} /> Excel</Button>
+          <Button variant="secondary" onClick={exportPdf} disabled={shown.length === 0}><FileText size={15} /> PDF</Button>
         </div>
       </div>
       <div className="grid grid-cols-3 gap-2 sm:max-w-md">
-        {stat('Trips', trips.length)}
+        {stat(filtering ? `Trips (of ${trips.length})` : 'Trips', shown.length)}
         {stat('Pickups', pickups.length)}
         {stat('Knock-offs', knockoffs.length)}
       </div>
@@ -192,6 +233,49 @@ export default function DailyPlan() {
         </div>
       ) : (
         <>
+          {/* Find a trip */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative min-w-[220px] flex-1">
+              <Search size={15} className="pointer-events-none absolute left-3 top-2.5 text-status-neutral" />
+              <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search trips — bus, reg, place, driver, time…"
+                className="w-full rounded-lg border border-black/15 bg-white py-2 pl-9 pr-8 text-sm text-navy outline-none focus:border-brand" />
+              {q && <button onClick={() => setQ('')} className="absolute right-2 top-2 rounded p-0.5 text-status-neutral hover:text-navy" aria-label="Clear search"><X size={14} /></button>}
+            </div>
+            <select value={fTime} onChange={(e) => setFTime(e.target.value)} className={filterCls} aria-label="Filter by time">
+              <option value="">All times</option>
+              {timeOpts.map((v) => <option key={v} value={v}>{v}</option>)}
+              {hasNoTime && <option value={NONE}>No time set</option>}
+            </select>
+            <select value={fType} onChange={(e) => setFType(e.target.value as '' | TripType)} className={filterCls} aria-label="Filter by type">
+              <option value="">All types</option>
+              {(['pickup', 'knockoff'] as TripType[]).map((v) => <option key={v} value={v}>{TRIP_LABEL[v]}</option>)}
+            </select>
+            <select value={fBus} onChange={(e) => setFBus(e.target.value)} className={filterCls} aria-label="Filter by bus">
+              <option value="">All buses</option>
+              {busOpts.map((v) => <option key={v} value={v}>{v}</option>)}
+            </select>
+            <select value={fRoute} onChange={(e) => setFRoute(e.target.value)} className={clsx(filterCls, 'max-w-[240px]')} aria-label="Filter by route">
+              <option value="">All routes</option>
+              {routeOpts.map((v) => <option key={v} value={v}>{v}</option>)}
+            </select>
+            <select value={fDriver} onChange={(e) => setFDriver(e.target.value)} className={clsx(filterCls, 'max-w-[200px]')} aria-label="Filter by driver">
+              <option value="">All drivers</option>
+              {driverOpts.map((v) => <option key={v} value={v}>{v}</option>)}
+              {hasNoDriver && <option value={NONE}>No driver assigned</option>}
+            </select>
+            {filtering && (
+              <button onClick={clearFilters} className="inline-flex items-center gap-1 rounded-full border border-black/15 bg-white px-2.5 py-1 text-xs font-medium text-navy hover:bg-canvas">
+                <X size={12} /> Clear · {shown.length} of {trips.length}
+              </button>
+            )}
+          </div>
+
+          {shown.length === 0 ? (
+            <div className="card flex flex-col items-center gap-2 py-10 text-center text-sm text-status-neutral">
+              <Search size={22} className="text-status-neutral/60" /> No trips match these filters.
+              <button onClick={clearFilters} className="text-xs font-medium text-brand hover:underline">Clear filters</button>
+            </div>
+          ) : (<>
           {/* Desktop table */}
           <div className="card hidden overflow-hidden md:block">
             <div className="overflow-x-auto">
@@ -204,7 +288,7 @@ export default function DailyPlan() {
                   </tr>
                 </thead>
                 <tbody>
-                  {trips.map((t, i) => (
+                  {shown.map((t, i) => (
                     <tr key={t.id} className={clsx(i % 2 && 'bg-canvas/40', editing?.id === t.id && 'ring-2 ring-inset ring-brand')}>
                       <td className="px-4 py-2.5 font-display font-bold text-navy">{t.departure_time || '—'}</td>
                       <td className="px-4 py-2.5"><TypePill type={t.trip_type} /></td>
@@ -232,7 +316,7 @@ export default function DailyPlan() {
 
           {/* Mobile cards */}
           <div className="space-y-2 md:hidden">
-            {trips.map((t) => (
+            {shown.map((t) => (
               <div key={t.id} className="card flex flex-wrap items-center gap-x-3 gap-y-1.5 p-3.5">
                 <span className="flex w-14 shrink-0 items-center gap-1 font-display text-base font-bold text-navy"><Clock size={13} className="text-brand" /> {t.departure_time || '—'}</span>
                 <TypePill type={t.trip_type} />
@@ -253,6 +337,7 @@ export default function DailyPlan() {
               </div>
             ))}
           </div>
+          </>)}
         </>
       )}
 
