@@ -32,7 +32,16 @@ export default function SyncStatus() {
 
   return (
     <>
-      {!isSupabaseConfigured && (
+      {/* Local development (npm run dev) is meant to run without a database, so the
+          full-width warning would only cover the page: a small corner tag instead.
+          Production builds are never DEV, so a misconfigured deploy still gets the bar. */}
+      {!isSupabaseConfigured && import.meta.env.DEV && (
+        <div className="pointer-events-none fixed bottom-2 left-2 z-[70] inline-flex items-center gap-1.5 rounded-full bg-status-critical/90 px-2.5 py-1 text-[11px] font-semibold text-white shadow"
+          title="Local mode: data is kept in this browser only, never sent to the live database.">
+          <DatabaseZap size={12} /> Local mode
+        </div>
+      )}
+      {!isSupabaseConfigured && !import.meta.env.DEV && (
         <div className="fixed inset-x-0 bottom-0 z-[70] border-t-2 border-status-critical bg-status-critical/95 px-4 py-2.5 text-white">
           <div className="mx-auto flex max-w-4xl items-start gap-2.5">
             <DatabaseZap size={18} className="mt-0.5 shrink-0" />
@@ -45,7 +54,7 @@ export default function SyncStatus() {
         </div>
       )}
       {msg && (
-        <div className={`fixed left-1/2 z-[60] w-[min(92vw,26rem)] -translate-x-1/2 ${isSupabaseConfigured ? 'bottom-4' : 'bottom-24'}`}>
+        <div className={`fixed left-1/2 z-[60] w-[min(92vw,26rem)] -translate-x-1/2 ${isSupabaseConfigured || import.meta.env.DEV ? 'bottom-4' : 'bottom-24'}`}>
           <div className="flex items-start gap-2 rounded-xl border border-status-warning/40 bg-surface px-4 py-3 shadow-cardhover">
             <AlertTriangle size={18} className="mt-0.5 shrink-0 text-status-warning" />
             <p className="flex-1 text-sm leading-snug text-navy">{msg}</p>
