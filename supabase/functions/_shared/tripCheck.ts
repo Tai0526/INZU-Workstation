@@ -1,0 +1,334 @@
+/**
+ * Trip verification — did each bus actually make the runs it was planned for,
+ * and do the runs people logged match what Geotab saw?
+ *
+ * Pure TypeScript with no imports, so the SAME code runs in:
+ *   - the geotab-verify Edge Function (Deno, phase 2),
+ *   - scripts/geotab-dryrun.ts (Node 22, run by hand against live Geotab),
+ *   - tripCheck.test.ts (offline tests with made-up GPS).
+ *
+ * The path logic is geotab-lab's (src/rules.ts), which operations signed off
+ * against real days: a bus's GPS track becomes a list of VISITS to named places,
+ * consecutive visits become MOVEMENTS, and a movement is a run when one of the
+ * business rules says so. It is read from the GPS path, never from Geotab's trip
+ * list: buses don't switch off at the gate, so the trip list misses most runs.
+ */
+
+// ── Inputs ──────────────────────────────────────────────────────────────────
+export interface Pt { x: number; y: number } // x = longitude, y = latitude
+export interface GeotabZone { name: string; points: Pt[] }
+/** One of our own surveyed areas (geo_areas): a polygon, or a circle in metres. */
+export interface Area { name: string; points?: { lat: number; lng: number }[]; lat?: number | null; lng?: number | null; radius?: number | null }
+/** A Workstation place and the zones/areas that mean it (geo_places). */
+export interface PlaceDef { place: string; kind: string; zones: string[]; drop_off_zones?: string[]; pick_up_zones?: string[] }
+export type TripType = 'pickup' | 'knockoff'
+/** A business rule (geo_trip_rules). */
+export interface Rule {
+  id: string; name: string; trip_type: TripType
+  from_place: string; from_areas: string[]
+  to_places: string[]; to_areas: string[]
+  window_from: string; window_to: string // site time HH:MM, end-exclusive, may wrap midnight
+  active: boolean
+}
+export interface GpsPt { dateTime: string; latitude: number; longitude: number; speed?: number }
+
+/** A planned Daily Plan trip. */
+export interface PlanTrip { id: string; fleet_no: string; trip_type: TripType; from_location: string; to_location: string; departure_time: string }
+/** A run someone logged in Bus Allocation. plan_trip_id = the plan it fulfils, if linked. */
+export interface LoggedRun { id: string; fleet_no: string; trip_type: TripType; location: string; departure_time: string; plan_trip_id?: string }
+
+// ── Outputs ─────────────────────────────────────────────────────────────────
+export interface Visit { place: string; enter: string; leave: string; stopped: boolean; areas: string[] }
+export interface Movement { fleet: string; depart: string; arrive: string; from: string; to: string; fromAreas: string[]; toAreas: string[] }
+export interface DetectedRun extends Movement { trip_type: TripType; rule_id: string; rule_name: string }
+
+export type CheckStatus =
+  | 'confirmed'        // planned/logged, and Geotab saw the run
+  | 'ran_not_logged'   // Geotab saw the run, nobody logged it in time
+  | 'logged_not_seen'  // logged, but Geotab saw no such run
+  | 'not_run'          // planned, not logged, and Geotab saw nothing
+  | 'other_bus'        // the planned bus didn't run it, but another bus did
+  | 'unplanned_run'    // Geotab saw a run that matches no plan and no log
+  | 'no_tracker'       // the bus sent no GPS, so nothing can be said
+  | 'pending'          // still inside the time people have to log it
+export interface Check {
+  id: string
+  kind: 'plan' | 'logged' | 'geotab'
+  plan_trip_id: string
+  allocation_id: string
+  fleet_no: string
+  trip_type: TripType | ''
+  planned_time: string
+  route: string
+  status: CheckStatus
+  detected: DetectedRun | null
+  rule_id: string
+  note: string
+}
+
+// ── Geometry (from geotab-lab src/geofences.ts) ─────────────────────────────
+export function metresBetween(aLat: number, aLng: number, bLat: number, bLng: number): number {
+  const R = 6371000, r = Math.PI / 180
+  const dLat = (bLat - aLat) * r, dLng = (bLng - aLng) * r
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(aLat * r) * Math.cos(bLat * r) * Math.sin(dLng / 2) ** 2
+  return 2 * R * Math.asin(Math.sqrt(h))
+}
+export function inPolygon(p: Pt, poly: Pt[]): boolean {
+  let inside = false
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i], b = poly[j]
+    if ((a.y > p.y) !== (b.y > p.y) && p.x < ((b.x - a.x) * (p.y - a.y)) / (b.y - a.y) + a.x) inside = !inside
+  }
+  return inside
+}
+
+// ── Places ──────────────────────────────────────────────────────────────────
+export interface Scope {
+  map: Map<string, string> // zone/area name → place
+  areas: Area[]            // our surveyed areas that belong to a place (checked first)
+  watched: GeotabZone[]    // Geotab zones that belong to a place, SMALLEST first
+}
+
+/**
+ * Everything place-lookup needs, built once. Zones nest (the gate's knock-off
+ * area sits inside the half-kilometre boom-gate zone), so the smallest is tested
+ * first — otherwise a precise area would lose to the big one it sits in.
+ */
+export function buildScope(places: PlaceDef[], zones: GeotabZone[], areas: Area[]): Scope {
+  const map = new Map<string, string>()
+  for (const p of places) for (const z of p.zones ?? []) if (!map.has(z)) map.set(z, p.place)
+  const size = (pts: Pt[]) => {
+    const la = pts.map((q) => q.y), lo = pts.map((q) => q.x)
+    return (Math.max(...la) - Math.min(...la)) * (Math.max(...lo) - Math.min(...lo))
+  }
+  const watched = zones.filter((z) => map.has(z.name) && (z.points?.length ?? 0) > 2).sort((a, b) => size(a.points) - size(b.points))
+  return { map, areas: areas.filter((a) => map.has(a.name)), watched }
+}
+
+/** The place, and the precise area within it, that a point falls in. */
+export function placeAt(p: Pt, scope: Scope): { place: string; area: string } | null {
+  for (const a of scope.areas) {
+    const place = scope.map.get(a.name)!
+    if (a.points && a.points.length > 2 && inPolygon(p, a.points.map((q) => ({ x: q.lng, y: q.lat })))) return { place, area: a.name }
+    if (a.lat != null && a.lng != null && a.radius != null && metresBetween(p.y, p.x, a.lat, a.lng) <= a.radius) return { place, area: a.name }
+  }
+  for (const z of scope.watched) if (inPolygon(p, z.points)) return { place: scope.map.get(z.name)!, area: z.name }
+  return null
+}
+
+// ── Track → visits → movements (from geotab-lab src/rules.ts) ───────────────
+export function visitsOf(points: GpsPt[], scope: Scope, mergeGapMinutes = 10): Visit[] {
+  const raw: Visit[] = []
+  let cur: Visit | null = null
+  const sorted = [...points].sort((a, b) => a.dateTime.localeCompare(b.dateTime))
+  for (const pt of sorted) {
+    const hit = placeAt({ x: pt.longitude, y: pt.latitude }, scope)
+    if (hit && cur && cur.place === hit.place) {
+      cur.leave = pt.dateTime
+      if (!cur.areas.includes(hit.area)) cur.areas.push(hit.area)
+      if ((pt.speed ?? 0) === 0) cur.stopped = true
+    } else {
+      if (cur) raw.push(cur)
+      cur = hit ? { place: hit.place, enter: pt.dateTime, leave: pt.dateTime, stopped: (pt.speed ?? 0) === 0, areas: [hit.area] } : null
+    }
+  }
+  if (cur) raw.push(cur)
+  // A bus weaving along a polygon edge crosses out and back: that is one visit.
+  const merged: Visit[] = []
+  for (const v of raw) {
+    const last = merged[merged.length - 1]
+    const gap = last ? (Date.parse(v.enter) - Date.parse(last.leave)) / 60000 : Infinity
+    if (last && last.place === v.place && gap <= mergeGapMinutes) {
+      last.leave = v.leave
+      last.stopped = last.stopped || v.stopped
+      for (const a of v.areas) if (!last.areas.includes(a)) last.areas.push(a)
+    } else merged.push(v)
+  }
+  return merged
+}
+
+export function movementsOf(fleet: string, visits: Visit[]): Movement[] {
+  const out: Movement[] = []
+  for (let i = 1; i < visits.length; i++) {
+    const a = visits[i - 1], b = visits[i]
+    if (a.place === b.place) continue
+    out.push({ fleet, depart: a.leave, arrive: b.enter, from: a.place, to: b.place, fromAreas: a.areas, toAreas: b.areas })
+  }
+  return out
+}
+
+// ── Site time ───────────────────────────────────────────────────────────────
+const toMin = (hm: string) => { const [h, m] = (hm || '0:0').split(':').map(Number); return (h || 0) * 60 + (m || 0) }
+/** Minutes past midnight, site time, for a UTC timestamp. */
+export const siteMinutes = (iso: string, utcOffset = 2) => { const d = new Date(Date.parse(iso) + utcOffset * 3600_000); return d.getUTCHours() * 60 + d.getUTCMinutes() }
+/** The site calendar date (yyyy-mm-dd) of a UTC timestamp. */
+export const siteDate = (iso: string, utcOffset = 2) => new Date(Date.parse(iso) + utcOffset * 3600_000).toISOString().slice(0, 10)
+export const siteHM = (iso: string, utcOffset = 2) => { const m = siteMinutes(iso, utcOffset); return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}` }
+/** Start-inclusive, end-exclusive; a window like 22:00–02:00 wraps midnight. */
+export function inWindow(min: number, from: string, to: string): boolean {
+  const a = toMin(from), b = toMin(to)
+  return a <= b ? min >= a && min < b : min >= a || min < b
+}
+
+// ── Rules ───────────────────────────────────────────────────────────────────
+const overlaps = (a: string[], b: string[]) => a.some((x) => b.includes(x))
+
+/** The movements that one of the active rules calls a run. First matching rule wins. */
+export function detectRuns(movements: Movement[], rules: Rule[], utcOffset = 2): DetectedRun[] {
+  const active = rules.filter((r) => r.active)
+  const out: DetectedRun[] = []
+  for (const m of movements) {
+    const min = siteMinutes(m.depart, utcOffset)
+    const rule = active.find((r) =>
+      r.from_place === m.from && r.to_places.includes(m.to) && inWindow(min, r.window_from, r.window_to)
+      && (!r.from_areas?.length || overlaps(r.from_areas, m.fromAreas))
+      && (!r.to_areas?.length || overlaps(r.to_areas, m.toAreas)))
+    if (rule) out.push({ ...m, trip_type: rule.trip_type, rule_id: rule.id, rule_name: rule.name })
+  }
+  return out
+}
+
+// ── Fleet numbers ───────────────────────────────────────────────────────────
+/**
+ * Geotab calls a bus "TRIBS INZ067 TPT INZU" or "INZ226"; the Workstation says
+ * "INZ 067" / "INZ 226". Compare on INZ + the number without leading zeros
+ * (geotab-lab lost INZ067 entirely once by comparing raw strings).
+ */
+export function canonFleet(name: string): string {
+  const m = (name || '').toUpperCase().match(/INZ\s*0*(\d+)/)
+  return m ? `INZ${Number(m[1])}` : (name || '').toUpperCase().replace(/\s+/g, '')
+}
+
+// ── Verification ────────────────────────────────────────────────────────────
+export interface VerifyInput {
+  date: string                 // the plan date, yyyy-mm-dd
+  nowIso: string               // when the check runs
+  plan: PlanTrip[]
+  logged: LoggedRun[]
+  detected: DetectedRun[]      // runs found from Geotab for this date
+  reporting: Set<string>       // canonFleet of buses that sent GPS in the window
+  graceHours?: number          // time people have to log a run (default 3)
+  toleranceMinutes?: number    // how far a run may be from the planned time (default 90)
+  swapToleranceMinutes?: number // tighter, for crediting a run to a different bus (default 45)
+  utcOffset?: number
+}
+
+/** Which township a trip serves: where a pickup starts, where a knock-off ends. */
+const townOf = (type: TripType | '', from: string, to: string) => (type === 'pickup' ? from : to).trim().toLowerCase()
+const splitRoute = (loc: string) => (loc || '').split('→').map((s) => s.trim())
+
+export function verifyDay(input: VerifyInput): Check[] {
+  const { date, plan, logged, detected, reporting } = input
+  const grace = (input.graceHours ?? 3) * 60
+  const tol = input.toleranceMinutes ?? 90
+  const swapTol = input.swapToleranceMinutes ?? 45
+  const off = input.utcOffset ?? 2
+  const nowMin = siteDate(input.nowIso, off) > date ? Infinity : siteDate(input.nowIso, off) < date ? -Infinity : siteMinutes(input.nowIso, off)
+  const runs = detected.filter((r) => siteDate(r.depart, off) === date).map((r) => ({ r, min: siteMinutes(r.depart, off), claimed: false }))
+  const out: Check[] = []
+
+  const nearest = (pred: (x: typeof runs[number]) => boolean, at: number, within = tol) =>
+    runs.filter((x) => !x.claimed && pred(x) && Math.abs(x.min - at) <= within).sort((a, b) => Math.abs(a.min - at) - Math.abs(b.min - at))[0]
+
+  const loggedFor = new Map<string, LoggedRun>()
+  for (const l of logged) if (l.plan_trip_id) loggedFor.set(l.plan_trip_id, l)
+
+  // Planned trips, earliest first so each claims its own run before a later one can.
+  const planSorted = [...plan].sort((a, b) => (a.departure_time || '').localeCompare(b.departure_time || ''))
+  // Pass 1: the bus that should have run it — the one logged, else the one planned
+  // (a log can record a swap made on the day).
+  const own = new Map<string, typeof runs[number] | undefined>()
+  for (const p of planSorted) {
+    const at = toMin(p.departure_time)
+    const town = townOf(p.trip_type, p.from_location, p.to_location)
+    const bus = canonFleet(loggedFor.get(p.id)?.fleet_no || p.fleet_no)
+    const hit = nearest((x) => canonFleet(x.r.fleet) === bus && x.r.trip_type === p.trip_type && townOf(x.r.trip_type, x.r.from, x.r.to) === town, at)
+    if (hit) hit.claimed = true
+    own.set(p.id, hit)
+  }
+  // Pass 2: an unlogged planned trip its bus didn't run — did another bus run that
+  // route close to the planned time? Not for logged trips (the log names the bus),
+  // and not when the planned bus sent no GPS — it may have run with a dead
+  // tracker, so crediting another bus would be a guess.
+  const swap = new Map<string, typeof runs[number] | undefined>()
+  for (const p of planSorted) {
+    if (own.get(p.id) || loggedFor.has(p.id) || !reporting.has(canonFleet(p.fleet_no))) continue
+    const at = toMin(p.departure_time)
+    const town = townOf(p.trip_type, p.from_location, p.to_location)
+    const hit = nearest((x) => x.r.trip_type === p.trip_type && townOf(x.r.trip_type, x.r.from, x.r.to) === town, at, swapTol)
+    if (hit) { hit.claimed = true; swap.set(p.id, hit) }
+  }
+
+  for (const p of planSorted) {
+    const at = toMin(p.departure_time)
+    const due = nowMin >= at + grace
+    const log = loggedFor.get(p.id)
+    const ran = own.get(p.id)
+    const other = swap.get(p.id)
+    const silent = !reporting.has(canonFleet(log?.fleet_no || p.fleet_no))
+    let status: CheckStatus
+    let note = ''
+    const seen = (x: typeof runs[number]) => `left ${x.r.from} ${siteHM(x.r.depart, off)}, reached ${x.r.to} ${siteHM(x.r.arrive, off)}`
+    if (ran) {
+      status = log ? 'confirmed' : due ? 'ran_not_logged' : 'pending'
+      note = seen(ran) + (!log && due ? ` — not logged within ${grace / 60} h` : '')
+    } else if (other) {
+      status = 'other_bus'
+      note = `${other.r.fleet} ran it instead (${seen(other)})`
+    } else if (log) {
+      status = silent ? 'no_tracker' : 'logged_not_seen'
+      note = silent ? `${p.fleet_no} sent no GPS, so the logged run can't be confirmed` : `logged, but Geotab saw no matching run within ${tol} min of ${p.departure_time}`
+    } else if (!due) {
+      status = 'pending'
+    } else {
+      status = silent ? 'no_tracker' : 'not_run'
+      note = silent ? `${p.fleet_no} sent no GPS` : 'not logged, and Geotab saw no matching run'
+    }
+    const hit = ran ?? other
+    out.push({
+      id: `${date}|plan|${p.id}`, kind: 'plan', plan_trip_id: p.id, allocation_id: log?.id ?? '',
+      fleet_no: p.fleet_no, trip_type: p.trip_type, planned_time: p.departure_time, route: `${p.from_location} → ${p.to_location}`,
+      status, detected: hit ? hit.r : null, rule_id: hit?.r.rule_id ?? '', note,
+    })
+  }
+
+  // Logged runs with no plan: check them against what's left.
+  const planIds = new Set(plan.map((p) => p.id))
+  for (const l of logged) {
+    if (l.plan_trip_id && planIds.has(l.plan_trip_id)) continue
+    const [from, to] = splitRoute(l.location)
+    const town = townOf(l.trip_type, from ?? '', to ?? '')
+    const at = toMin(l.departure_time)
+    const hit = nearest((x) => canonFleet(x.r.fleet) === canonFleet(l.fleet_no) && x.r.trip_type === l.trip_type && (!town || townOf(x.r.trip_type, x.r.from, x.r.to) === town), at)
+    if (hit) hit.claimed = true
+    const silent = !reporting.has(canonFleet(l.fleet_no))
+    out.push({
+      id: `${date}|logged|${l.id}`, kind: 'logged', plan_trip_id: '', allocation_id: l.id,
+      fleet_no: l.fleet_no, trip_type: l.trip_type, planned_time: l.departure_time, route: l.location,
+      status: hit ? 'confirmed' : silent ? 'no_tracker' : 'logged_not_seen', detected: hit ? hit.r : null, rule_id: hit?.r.rule_id ?? '',
+      note: hit ? `left ${hit.r.from} ${siteHM(hit.r.depart, off)}, reached ${hit.r.to} ${siteHM(hit.r.arrive, off)} (unplanned run)` : silent ? `${l.fleet_no} sent no GPS` : 'logged, but Geotab saw no matching run',
+    })
+  }
+
+  // Whatever Geotab saw that nothing claimed.
+  for (const x of runs) {
+    if (x.claimed) continue
+    out.push({
+      id: `${date}|geotab|${canonFleet(x.r.fleet)}|${x.r.depart}`, kind: 'geotab', plan_trip_id: '', allocation_id: '',
+      fleet_no: x.r.fleet, trip_type: x.r.trip_type, planned_time: siteHM(x.r.depart, off), route: `${x.r.from} → ${x.r.to}`,
+      status: 'unplanned_run', detected: x.r, rule_id: x.r.rule_id, note: `${x.r.rule_name}: not in the plan and not logged`,
+    })
+  }
+  return out
+}
+
+export const STATUS_LABEL: Record<CheckStatus, string> = {
+  confirmed: 'Confirmed by Geotab',
+  ran_not_logged: 'Ran — not logged',
+  logged_not_seen: 'Logged — Geotab saw no run',
+  not_run: 'Not run',
+  other_bus: 'Another bus ran it',
+  unplanned_run: 'Unplanned run',
+  no_tracker: 'No GPS from bus',
+  pending: 'Waiting',
+}

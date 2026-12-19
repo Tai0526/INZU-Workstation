@@ -187,7 +187,7 @@ export default function DailyPlan() {
       }
     })
     const created = dailyPlanStore.bulkAdd(payloads)
-    linkToMaster(readyRows.flatMap((r, idx) => (r.masterId ? [{ tripId: created[idx].id, masterId: r.masterId, date }] : [])))
+    linkToMaster(branch, readyRows.flatMap((r, idx) => (r.masterId ? [{ tripId: created[idx].id, masterId: r.masterId, date }] : [])))
     // Half-filled rows stay on the sheet rather than vanishing.
     const left = rows.filter((r) => !isReadyRow(r) && !isBlankRow(r))
     setRows(left.length ? left : [blankRow(defaultType), blankRow(defaultType), blankRow(defaultType)])

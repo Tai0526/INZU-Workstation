@@ -260,6 +260,12 @@ function supabaseConfig<T>({ key, lsKey, default: def, merge }: { key: string; l
   let started = false
   let hydrating = false
   let lastHydrateAt = 0
+  // True once this browser holds the server's value. Until then the cache is only
+  // the default (often an empty list), and saving it would REPLACE the whole
+  // shared row — every job card, checklist or employee file — with a near-empty
+  // one. That is how a full list could vanish: someone saved while their copy
+  // was still loading (or had failed to load). Saves wait for this instead.
+  let loaded = false
   // The latest value written locally but not yet acknowledged by the server.
   let pending: { value: T } | null = null
   let flushing = false
@@ -285,6 +291,7 @@ function supabaseConfig<T>({ key, lsKey, default: def, merge }: { key: string; l
     hydrating = false
     lastHydrateAt = Date.now()
     if (error) { console.error(`[config:${key}] load failed:`, error.message); return }
+    loaded = true // the server answered; from here on a save builds on real data
     // A local change that hasn't been stored yet must survive a hydrate — otherwise
     // stale server state overwrites work in flight.
     if (pending) { void flush(); return }
@@ -324,7 +331,7 @@ function supabaseConfig<T>({ key, lsKey, default: def, merge }: { key: string; l
     loadOutbox()
     if (pending) { apply(pending.value); void flush() } // show un-synced work immediately, then retry
     // Keep the outbox across sign-out so an unsynced change survives a re-login.
-    db.auth.onAuthStateChange((_e, session) => { if (session) void hydrate(); else { cache = def; emit() } })
+    db.auth.onAuthStateChange((_e, session) => { if (session) void hydrate(); else { loaded = false; cache = def; emit() } })
     db.channel(`rt-config-${key}`)
       .on('postgres_changes', { event: '*', schema: 'public', table: CONFIG_TABLE, filter: `key=eq.${key}` }, (p: any) => {
         if (pending) return // our own un-saved change wins until it lands
@@ -335,6 +342,13 @@ function supabaseConfig<T>({ key, lsKey, default: def, merge }: { key: string; l
   return {
     get: () => { start(); return cache },
     set: (value) => {
+      if (!loaded && !pending) {
+        // Refuse rather than overwrite the shared row with a stale/empty copy.
+        console.warn(`[config:${key}] save refused: latest data not loaded yet`)
+        reportSyncError(key, 'Still loading the latest data, so that change was not saved. Wait a moment and try again.')
+        void hydrate()
+        return
+      }
       cache = value; emit()
       pending = { value }
       saveOutbox()

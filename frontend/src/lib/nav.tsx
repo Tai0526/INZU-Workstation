@@ -69,6 +69,7 @@ export const NAV: NavNode[] = [
       { label: 'Daily Plan', path: '/operations/daily-plan', blurb: 'The day’s intended movements — driver, bus, from → to (default Main Mine Gate), departure time. Mobile-friendly entry; exportable; total trips at a glance.' },
       { label: 'Weekly Plan', path: '/operations/weekly-plan', blurb: 'Assign drivers to vehicles for the week. Drag (or tap) on-shift drivers onto a bus; pull in off-duty drivers to cover a shortage and it logs overtime automatically.' },
       { label: 'Bus Allocation', path: '/operations/allocation', blurb: 'The actuals report of how buses moved — driver, bus, route, time and passengers carried. Routes are pulled from the Mileage catalogue.' },
+      { label: 'Trip Verification', path: '/operations/verification', blurb: 'Geotab checks every planned and logged trip against what the buses actually did — runs made but not logged, runs logged but never made — using business rules on geotab-lab zones.' },
     ],
   },
   {

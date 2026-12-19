@@ -34,6 +34,7 @@ const SpeedEvents = lazy(() => import('@/pages/speed/SpeedEvents'))
 const OperationsOverview = lazy(() => import('@/pages/operations/OperationsOverview'))
 const MasterPlan = lazy(() => import('@/pages/operations/MasterPlan'))
 const DailyPlan = lazy(() => import('@/pages/operations/DailyPlan'))
+const TripVerification = lazy(() => import('@/pages/operations/TripVerification'))
 const WeeklyPlan = lazy(() => import('@/pages/operations/WeeklyPlan'))
 const BusAllocation = lazy(() => import('@/pages/operations/BusAllocation'))
 const Mileage = lazy(() => import('@/pages/operations/Mileage'))
@@ -104,6 +105,7 @@ const REAL_PAGES: Record<string, React.ComponentType> = {
   '/operations/daily-plan': DailyPlan,
   '/operations/weekly-plan': WeeklyPlan,
   '/operations/allocation': BusAllocation,
+  '/operations/verification': TripVerification,
   '/mileage': MileageOverview,
   '/mileage/log': MileageLog,
   '/mileage/vehicles': MileageVehicles,

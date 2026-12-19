@@ -12,6 +12,8 @@ import SearchableSelect from '@/components/ui/SearchableSelect'
 import { useVehicles } from '@/lib/fleet/store'
 import { useDrivers } from '@/lib/drivers/store'
 import { useAllocations, allocationsStore, useDailyPlan, useAllocPlanLinks, allocPlanLinks } from '@/lib/operations/store'
+import { useTripChecks } from '@/lib/geotab/store'
+import StatusPill from '@/components/geotab/StatusPill'
 import { type Allocation, type AllocationInput, type DailyPlanTrip, type TripType, TRIP_LABEL, DEFAULT_TO_LOCATION } from '@/lib/operations/types'
 import { useLocations } from '@/lib/operations/locations'
 import { downloadAllocTemplate, parseAllocations, exportAllocations, type AllocImportResult } from '@/lib/operations/excel'
@@ -316,6 +318,8 @@ function TypePill({ type }: { type: TripType }) {
 // A planned trip with inline passenger logging — the core mobile action.
 // Once logged a run is FINAL (locked); only an administrator can re-open it.
 function PlanCard({ trip, actual, canPlan, isAdmin, branch, date, vehicles, drivers }: { trip: DailyPlanTrip; actual?: Allocation; canPlan: boolean; isAdmin: boolean; branch: BranchCode; date: string; vehicles: any[]; drivers: any[] }) {
+  // Geotab's verdict on this planned trip (written by the verifier job), if any.
+  const check = useTripChecks().find((c) => c.plan_trip_id === trip.id && c.kind === 'plan')
   const [open, setOpen] = useState(false)
   const [pax, setPax] = useState('')
   const [time, setTime] = useState('')
@@ -356,6 +360,7 @@ function PlanCard({ trip, actual, canPlan, isAdmin, branch, date, vehicles, driv
         <TypePill type={trip.trip_type} />
         <span className="inline-flex items-center gap-1 text-xs text-status-neutral"><Clock size={12} /> {trip.departure_time || '—'}</span>
         {actual && <span className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-status-good"><CheckCircle2 size={13} /> Logged</span>}
+        {check && check.status !== 'pending' && <span title={check.note} className={actual ? '' : 'ml-auto'}><StatusPill status={check.status} /></span>}
       </div>
       <div className="mt-2 flex items-center gap-2">
         <span className="inline-flex items-center gap-1 font-semibold text-navy"><Bus size={14} className="text-status-neutral" /> {trip.fleet_no || '—'}</span>
