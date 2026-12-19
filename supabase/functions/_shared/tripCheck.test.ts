@@ -160,3 +160,13 @@ test('a planned run the system logged itself is "auto-logged", not "verified"', 
   const [c] = verifyDay({ date: '2026-12-19', nowIso: '2026-12-19T12:00:00Z', plan, logged, detected, reporting: new Set(['INZ226']) })
   assert.equal(c.status, 'auto_logged')
 })
+
+test('an unplanned run is due for auto-logging only 3 hours after it left', () => {
+  const detected = [{ fleet: 'INZ 230', depart: '2026-12-19T05:41:00Z', arrive: '2026-12-19T06:15:00Z', from: 'Main Mine Gate', to: 'Kisasa', fromAreas: [], toAreas: [], trip_type: 'knockoff' as const, rule_id: 'R', rule_name: 'Morning knock-off' }]
+  const at = (iso: string) => verifyDay({ date: '2026-12-19', nowIso: iso, plan: [], logged: [], detected, reporting: new Set(['INZ230']) })[0]
+  assert.equal(at('2026-12-19T08:00:00Z').due, false) // 10:00 site, left 07:41
+  assert.equal(at('2026-12-19T08:45:00Z').due, true)  // 10:45 site
+  const logged = [{ id: 'AL-auto-x', fleet_no: 'INZ 230', trip_type: 'knockoff' as const, location: 'Main Mine Gate → Kisasa', departure_time: '07:41', auto: true }]
+  const [c] = verifyDay({ date: '2026-12-19', nowIso: '2026-12-19T12:00:00Z', plan: [], logged, detected, reporting: new Set(['INZ230']) })
+  assert.equal(c.kind, 'logged'); assert.equal(c.status, 'auto_logged')
+})

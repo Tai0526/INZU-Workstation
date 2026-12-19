@@ -66,6 +66,8 @@ export interface Check {
   detected: DetectedRun | null
   rule_id: string
   note: string
+  /** The 3-hour window for people to log it has passed (the server may auto-log it). */
+  due: boolean
 }
 
 // ── Geometry (from geotab-lab src/geofences.ts) ─────────────────────────────
@@ -290,7 +292,7 @@ export function verifyDay(input: VerifyInput): Check[] {
     out.push({
       id: `${date}|plan|${p.id}`, kind: 'plan', plan_trip_id: p.id, allocation_id: log?.id ?? '',
       fleet_no: p.fleet_no, trip_type: p.trip_type, planned_time: p.departure_time, route: `${p.from_location} → ${p.to_location}`,
-      status, detected: hit ? hit.r : null, rule_id: hit?.r.rule_id ?? '', note,
+      status, detected: hit ? hit.r : null, rule_id: hit?.r.rule_id ?? '', note, due,
     })
   }
 
@@ -307,7 +309,7 @@ export function verifyDay(input: VerifyInput): Check[] {
     out.push({
       id: `${date}|logged|${l.id}`, kind: 'logged', plan_trip_id: '', allocation_id: l.id,
       fleet_no: l.fleet_no, trip_type: l.trip_type, planned_time: l.departure_time, route: l.location,
-      status: hit ? 'confirmed' : silent ? 'no_tracker' : 'logged_not_seen', detected: hit ? hit.r : null, rule_id: hit?.r.rule_id ?? '',
+      status: hit ? (l.auto ? 'auto_logged' : 'confirmed') : silent ? 'no_tracker' : 'logged_not_seen', detected: hit ? hit.r : null, rule_id: hit?.r.rule_id ?? '', due: true,
       note: hit ? `left ${hit.r.from} ${siteHM(hit.r.depart, off)}, reached ${hit.r.to} ${siteHM(hit.r.arrive, off)} (unplanned run)` : silent ? `${l.fleet_no} sent no GPS` : 'logged, but Geotab saw no matching run',
     })
   }
@@ -319,6 +321,7 @@ export function verifyDay(input: VerifyInput): Check[] {
       id: `${date}|geotab|${canonFleet(x.r.fleet)}|${x.r.depart}`, kind: 'geotab', plan_trip_id: '', allocation_id: '',
       fleet_no: x.r.fleet, trip_type: x.r.trip_type, planned_time: siteHM(x.r.depart, off), route: `${x.r.from} → ${x.r.to}`,
       status: 'unplanned_run', detected: x.r, rule_id: x.r.rule_id, note: `${x.r.rule_name}: not in the plan and not logged`,
+      due: nowMin >= x.min + grace,
     })
   }
   return out

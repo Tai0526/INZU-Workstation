@@ -137,23 +137,47 @@ Deno.serve(async (req: Request) => {
 
         const checks = verifyDay({ date, nowIso, plan, logged, detected, reporting, utcOffset: OFFSET })
 
-        // ── Auto-log planned runs that ran but weren't logged in time ─────
+        // ── Auto-log runs nobody logged within 3 hours ───────────────────
+        //  • planned, its own bus ran it            → logged against the plan
+        //  • planned, another bus ran it (swap)     → logged against the plan, with that bus
+        //  • not planned, and no plan it replaced   → logged as an unplanned run
+        // Passengers = the bus's seats until a person enters the real count. A run a
+        // person removed is never added again (its check row remembers it).
         let autoLogged = 0
         for (const c of checks) {
-          if (c.kind !== 'plan' || c.status !== 'ran_not_logged' || !c.detected) continue
-          if (prev.get(c.id)?.status === 'auto_logged') { c.note += ' — its auto-logged run was removed, so it is not added again'; continue }
-          const p = planRows.find((t) => t.id === c.plan_trip_id)!
-          const veh = vehByFleet.get(canonFleet(p.fleet_no))
-          const id = `AL-auto-${p.id}`
+          if (!c.detected || !c.due) continue
+          const planned = c.kind === 'plan' && (c.status === 'ran_not_logged' || c.status === 'other_bus')
+          const unplanned = c.kind === 'geotab' && c.status === 'unplanned_run'
+          if (!planned && !unplanned) continue
+          const old = prev.get(c.id)
+          if (old?.status === 'auto_logged' || old?.status === 'dismissed') {
+            // Already auto-logged once and the run is gone: a person removed it.
+            if (unplanned) { c.status = 'dismissed'; c.note = old.status === 'dismissed' ? old.note : 'Its auto-logged run was removed, so it is not added again' }
+            else c.note += ' — its auto-logged run was removed, so it is not added again'
+            continue
+          }
+          const d = c.detected
+          const p = planned ? planRows.find((t) => t.id === c.plan_trip_id)! : null
+          const busName = c.status === 'other_bus' || !p ? d.fleet : p.fleet_no
+          const veh = vehByFleet.get(canonFleet(busName))
+          const time = siteHM(d.depart, OFFSET)
+          const seen = `left ${d.from} ${time}, reached ${d.to} ${siteHM(d.arrive, OFFSET)}`
+          const id = p ? `AL-auto-${p.id}` : `AL-auto-${date}-${canonFleet(d.fleet)}-${time.replace(':', '')}`
+          const notes = p
+            ? (c.status === 'other_bus'
+              ? `Auto-logged: ${veh?.fleet_no ?? d.fleet} ran it instead of ${p.fleet_no} (${seen}). Not logged within 3 h.`
+              : `Auto-logged: Geotab saw it ${seen}. Not logged within 3 h.`)
+            : `Auto-logged: unplanned move seen by Geotab (${d.rule_name}), ${seen}. Not logged within 3 h.`
           const { error } = await db.from('op_allocations').upsert({
-            id, branch, date, trip_type: p.trip_type, driver_name: p.driver_name ?? '', fleet_no: p.fleet_no, reg_no: veh?.reg_plate || p.reg_no || '',
-            route_id: '', location: `${p.from_location} → ${p.to_location}`, departure_time: siteHM(c.detected.depart, OFFSET),
-            passengers: veh?.capacity ?? null, planned_km: 0, plan_trip_id: p.id, source: 'auto',
-            notes: `Auto-logged: Geotab saw it ${c.note.split(' — ')[0]}, not logged within 3 h. Passengers = bus capacity until corrected.`,
+            id, branch, date, trip_type: p?.trip_type ?? d.trip_type,
+            driver_name: p && c.status !== 'other_bus' ? p.driver_name ?? '' : '',
+            fleet_no: veh?.fleet_no ?? busName, reg_no: veh?.reg_plate || (p && c.status !== 'other_bus' ? p.reg_no : '') || '',
+            route_id: '', location: p ? `${p.from_location} → ${p.to_location}` : `${d.from} → ${d.to}`, departure_time: time,
+            passengers: veh?.capacity ?? null, planned_km: 0, plan_trip_id: p?.id ?? null, source: 'auto', notes,
             created_by: SYSTEM, created_at: nowIso, updated_by: SYSTEM, updated_at: nowIso,
           }, { onConflict: 'id', ignoreDuplicates: true })
           if (error) { c.note += ` — auto-log failed: ${error.message}`; continue }
-          c.status = 'auto_logged'; c.allocation_id = id; autoLogged++
+          c.status = 'auto_logged'; c.allocation_id = id; c.note = notes; autoLogged++
         }
 
         // ── Save the verdicts ────────────────────────────────────────────
@@ -173,7 +197,10 @@ Deno.serve(async (req: Request) => {
           const { error } = await db.from('geo_trip_checks').upsert(rows, { onConflict: 'id' })
           if (error) throw new Error(`Saving checks: ${error.message}`)
         }
-        const stale = [...prev.keys()].filter((id) => !rows.some((r) => r.id === id))
+        // Keep a Geotab-only run's row once it was auto-logged or dismissed: it is the
+        // memory that stops a removed auto-logged run being added back.
+        const stale = [...prev.values()].filter((o) => !rows.some((r) => r.id === o.id)
+          && !(o.kind === 'geotab' && (o.status === 'auto_logged' || o.status === 'dismissed'))).map((o) => o.id as string)
         if (stale.length) await db.from('geo_trip_checks').delete().in('id', stale)
 
         const tally: Record<string, number> = {}

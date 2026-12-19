@@ -56,8 +56,9 @@ function seenLine(c: TripCheck) {
 function GeotabTime({ check, open, onToggle }: { check?: TripCheck; open: boolean; onToggle: () => void }) {
   if (!check?.detected) return null
   return (
-    <button onClick={onToggle} title="Exact times from Geotab" className="inline-flex items-center gap-1 rounded-full border border-black/10 px-1.5 py-0.5 text-[11px] font-medium text-navy hover:bg-canvas">
-      <Satellite size={11} className="text-status-neutral" /> {siteHM(check.detected.depart)}
+    <button onClick={onToggle} title={open ? 'Hide Geotab times' : 'Exact times from Geotab'}
+      className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${open ? 'border-navy bg-navy text-white' : 'border-black/10 bg-white text-navy hover:bg-canvas'}`}>
+      <Satellite size={11} className={open ? '' : 'text-status-neutral'} /> GPS {siteHM(check.detected.depart)}
     </button>
   )
 }
@@ -366,6 +367,19 @@ function TypePill({ type }: { type: TripType }) {
 
 // A planned trip with inline passenger logging — the core mobile action.
 // Once logged a run is FINAL (locked); only an administrator can re-open it.
+/** Under an auto-logged run: why it's there, and whether the passenger count is real yet. */
+function AutoNote({ run }: { run: Allocation }) {
+  if (run.source === 'auto') return (
+    <div className="flex items-start gap-1.5 rounded-lg bg-brand-tint/60 px-2 py-1.5 text-[11px] text-brand">
+      <Bot size={12} className="mt-px shrink-0" /> Logged by the system from Geotab. Passengers = the bus's seats until someone enters the real count.
+    </div>
+  )
+  if (run.source === 'auto_corrected') return (
+    <div className="flex items-center gap-1.5 text-[11px] text-status-neutral"><Check size={12} className="text-status-good" /> Passenger count entered by <span className="font-medium text-navy">{run.updated_by}</span></div>
+  )
+  return null
+}
+
 function PlanCard({ trip, actual, check, canPlan, isAdmin, branch, date, vehicles, drivers }: { trip: DailyPlanTrip; actual?: Allocation; check?: TripCheck; canPlan: boolean; isAdmin: boolean; branch: BranchCode; date: string; vehicles: any[]; drivers: any[] }) {
   // `check` = Geotab's verdict on this planned trip (from the trip-check job), if any.
   const [open, setOpen] = useState(false)
@@ -407,25 +421,25 @@ function PlanCard({ trip, actual, check, canPlan, isAdmin, branch, date, vehicle
 
   return (
     <div className={`rounded-xl border p-3 ${actual ? 'border-status-good/40 bg-status-good/[0.04]' : 'border-black/10 bg-white'}`}>
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <TypePill type={trip.trip_type} />
         <span className="inline-flex items-center gap-1 text-xs text-status-neutral"><Clock size={12} /> {trip.departure_time || '—'}</span>
-        <span className="ml-auto flex items-center gap-1.5">
+        <span className="ml-auto shrink-0">
           {actual ? (
-            isAuto(actual) ? <StatusPill status="auto_logged" label={actual.source === 'auto_corrected' ? 'Auto-logged · corrected' : 'Auto-logged'} />
+            isAuto(actual) ? <StatusPill status="auto_logged" />
               : check && check.status !== 'pending' ? <StatusPill status={check.status} />
                 : <span className="inline-flex items-center gap-1 text-xs font-medium text-status-good"><CheckCircle2 size={13} /> Logged</span>
           ) : check?.status === 'pending' && check.detected ? <StatusPill status="pending" label={`Ran · log by ${addHours(trip.departure_time, 3)}`} />
             : check && check.status !== 'pending' ? <StatusPill status={check.status} /> : null}
-          <GeotabTime check={check} open={detail} onToggle={() => setDetail((d) => !d)} />
         </span>
       </div>
-      {detail && <GeotabDetail check={check} />}
       <div className="mt-2 flex items-center gap-2">
-        <span className="inline-flex items-center gap-1 font-semibold text-navy"><Bus size={14} className="text-status-neutral" /> {trip.fleet_no || '—'}</span>
-        <span className="truncate text-sm text-status-neutral">{trip.driver_name || 'No driver'}</span>
+        <span className="inline-flex shrink-0 items-center gap-1 font-semibold text-navy"><Bus size={14} className="text-status-neutral" /> {trip.fleet_no || '—'}</span>
+        <span className="min-w-0 flex-1 truncate text-sm text-status-neutral">{trip.driver_name || 'No driver'}</span>
+        <GeotabTime check={check} open={detail} onToggle={() => setDetail((d) => !d)} />
       </div>
       <div className="mt-0.5 text-xs text-status-neutral">{trip.from_location || '—'} → {trip.to_location || '—'}</div>
+      {detail && <GeotabDetail check={check} />}
 
       {actual && !open && (
         <div className="mt-2 space-y-1.5 border-t border-black/5 pt-2">
@@ -436,11 +450,7 @@ function PlanCard({ trip, actual, check, canPlan, isAdmin, branch, date, vehicle
             {driverChanged && <span className="rounded bg-status-warning/15 px-1.5 py-0.5 text-[11px] text-[#8a6d10]">driver {actual.driver_name}</span>}
           </div>
           {actual.notes && <div className="text-xs text-status-neutral">{isAuto(actual) ? '' : 'Reason: '}<span className="font-medium text-navy">{actual.notes}</span></div>}
-          {needsCount && (
-            <div className="flex items-start gap-1.5 rounded-lg bg-brand-tint/60 px-2 py-1.5 text-[11px] text-brand">
-              <Bot size={12} className="mt-px shrink-0" /> Logged by the system from Geotab — passengers are the bus's seats until someone enters the real count.
-            </div>
-          )}
+          <AutoNote run={actual} />
           <div className="flex items-center gap-2 pt-0.5">
             <span className="inline-flex items-center gap-1 rounded-full bg-navy/5 px-2 py-0.5 text-[11px] font-medium text-navy"><Lock size={11} /> Final</span>
             {needsCount && canPlan ? <button onClick={begin} className="ml-auto text-xs font-semibold text-brand hover:underline">Enter real count</button>
@@ -498,27 +508,33 @@ function PlanCard({ trip, actual, check, canPlan, isAdmin, branch, date, vehicle
 // An unplanned (ad-hoc) actual run.
 function ActualCard({ run, check, canPlan, onEdit }: { run: Allocation; check?: TripCheck; canPlan: boolean; onEdit: () => void }) {
   const [detail, setDetail] = useState(false)
+  // (The section heading already says "Unplanned"; the card shows the verdict.)
   return (
     <div className="rounded-xl border border-status-warning/30 bg-status-warning/[0.04] p-3">
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <TypePill type={run.trip_type} />
         <span className="inline-flex items-center gap-1 text-xs text-status-neutral"><Clock size={12} /> {run.departure_time || '—'}</span>
-        <span className="ml-auto flex items-center gap-1.5">
-          {check && check.status !== 'pending' && <StatusPill status={check.status} />}
-          <GeotabTime check={check} open={detail} onToggle={() => setDetail((d) => !d)} />
-          <span className="rounded bg-status-warning/15 px-1.5 py-0.5 text-[11px] font-medium text-[#8a6d10]">Unplanned</span>
+        <span className="ml-auto shrink-0">
+          {isAuto(run) ? <StatusPill status="auto_logged" /> : check && check.status !== 'pending' ? <StatusPill status={check.status} /> : null}
         </span>
       </div>
-      {detail && <GeotabDetail check={check} />}
       <div className="mt-2 flex items-center gap-2">
-        <span className="inline-flex items-center gap-1 font-semibold text-navy"><Bus size={14} className="text-status-neutral" /> {run.fleet_no || '—'}</span>
-        <span className="truncate text-sm text-status-neutral">{run.driver_name || 'No driver'}</span>
+        <span className="inline-flex shrink-0 items-center gap-1 font-semibold text-navy"><Bus size={14} className="text-status-neutral" /> {run.fleet_no || '—'}</span>
+        <span className="min-w-0 flex-1 truncate text-sm text-status-neutral">{run.driver_name || 'No driver'}</span>
+        <GeotabTime check={check} open={detail} onToggle={() => setDetail((d) => !d)} />
       </div>
       <div className="mt-0.5 text-xs text-status-neutral">{run.location || '—'}</div>
-      <div className="mt-2 flex items-center gap-3 border-t border-black/5 pt-2 text-sm">
-        <span className="inline-flex items-center gap-1 font-semibold text-navy"><Users size={14} className="text-status-neutral" /> {run.passengers ?? '—'} pax</span>
-        {canPlan && <button onClick={onEdit} className="text-xs font-medium text-brand hover:underline"><Pencil size={12} className="mr-1 inline" />Edit</button>}
-        {canPlan && <button onClick={() => confirm('Remove this run?') && allocationsStore.remove(run.id)} className="ml-auto text-xs font-medium text-status-critical hover:underline"><Trash2 size={12} className="mr-1 inline" />Remove</button>}
+      {detail && <GeotabDetail check={check} />}
+      <div className="mt-2 space-y-1.5 border-t border-black/5 pt-2">
+        {run.notes && <div className="text-xs font-medium text-navy">{run.notes}</div>}
+        <AutoNote run={run} />
+        <div className="flex items-center gap-3 text-sm">
+          <span className="inline-flex items-center gap-1 font-semibold text-navy"><Users size={14} className="text-status-neutral" /> {run.passengers ?? '—'} pax</span>
+          {canPlan && (run.source === 'auto'
+            ? <button onClick={onEdit} className="text-xs font-semibold text-brand hover:underline">Enter real count</button>
+            : <button onClick={onEdit} className="text-xs font-medium text-brand hover:underline"><Pencil size={12} className="mr-1 inline" />Edit</button>)}
+          {canPlan && <button onClick={() => confirm(isAuto(run) ? 'Remove this auto-logged run? The system will not add it again.' : 'Remove this run?') && allocationsStore.remove(run.id)} className="ml-auto text-xs font-medium text-status-critical hover:underline"><Trash2 size={12} className="mr-1 inline" />Remove</button>}
+        </div>
       </div>
     </div>
   )
@@ -528,10 +544,10 @@ function ActualCard({ run, check, canPlan, onEdit }: { run: Allocation; check?: 
 function GeotabRunCard({ check, canPlan, onLog }: { check: TripCheck; canPlan: boolean; onLog: () => void }) {
   return (
     <div className="rounded-xl border border-dashed border-brand/50 bg-brand-tint/20 p-3">
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         {check.trip_type && <TypePill type={check.trip_type as TripType} />}
         <span className="inline-flex items-center gap-1 text-xs text-status-neutral"><Satellite size={12} /> {check.planned_time}</span>
-        <span className="ml-auto"><StatusPill status="unplanned_run" /></span>
+        <span className="ml-auto shrink-0"><StatusPill status="unplanned_run" label={`Not logged · auto-logs ${addHours(check.planned_time, 3)}`} /></span>
       </div>
       <div className="mt-2 flex items-center gap-2"><span className="inline-flex items-center gap-1 font-semibold text-navy"><Bus size={14} className="text-status-neutral" /> {check.fleet_no}</span></div>
       <div className="mt-0.5 text-xs text-status-neutral">{check.route}</div>
@@ -655,7 +671,7 @@ function RunModal({ state, onClose, branch, date, vehicles, drivers, locations }
     const from = isPickup ? other : gate
     const to = isPickup ? gate : other
     const payload: AllocationInput = { ...f, location: joinRoute(from, to) }
-    if (e) allocationsStore.update(e.id, payload); else allocationsStore.add(payload)
+    if (e) allocationsStore.update(e.id, e.source === 'auto' ? { ...payload, source: 'auto_corrected' as const } : payload); else allocationsStore.add(payload)
     onClose()
   }
 
