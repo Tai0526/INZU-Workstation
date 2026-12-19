@@ -1,12 +1,14 @@
 import { useMemo, useState } from 'react'
 import { BarChart, Bar, Cell, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, ComposedChart, Line } from 'recharts'
-import { Lock, AlertTriangle, Bus, Route as RouteIcon, Clock } from 'lucide-react'
+import { Lock, AlertTriangle, Bus, Route as RouteIcon, Clock, ChevronLeft, ChevronRight, ArrowRight, CalendarDays } from 'lucide-react'
+import { Link } from 'react-router-dom'
 import clsx from 'clsx'
 import { useAuth } from '@/auth/AuthContext'
 import { ROLES, BRANCHES } from '@/lib/roles'
-import KpiCard from '@/components/ui/KpiCard'
+import { AttentionStrip, ProgressBar, Segmented, StatTile, localToday } from '@/components/ops/kit'
+import BusTripCounts from '@/components/ops/BusTripCounts'
 import { TRIP_LABEL } from '@/lib/operations/types'
-import { useAllocations } from '@/lib/operations/store'
+import { useAllocations, useDailyPlan } from '@/lib/operations/store'
 import { useVehicles } from '@/lib/fleet/store'
 
 /**
@@ -31,14 +33,23 @@ export default function OperationsOverview() {
   const branch = user!.branch
   const branchLabel = BRANCHES.find((b) => b.code === branch)!.short
 
-  const allocations = useAllocations().filter((a) => a.branch === branch)
-  const activeBuses = useVehicles().filter((v) => v.branch === branch && v.status === 'active').length
+  const allAllocs = useAllocations()
+  const allocations = useMemo(() => allAllocs.filter((a) => a.branch === branch), [allAllocs, branch])
+  const activeList = useVehicles().filter((v) => v.branch === branch && v.status === 'active')
+  const activeBuses = activeList.length
+  // Today at a glance
+  const todayISO = localToday()
+  const todayPlan = useDailyPlan().filter((t) => t.branch === branch && t.date === todayISO).length
+  const todayRuns = allocations.filter((a) => a.date === todayISO)
+  const todayPax = todayRuns.reduce((s, a) => s + (a.passengers ?? 0), 0)
 
   const curMonth = new Date().toISOString().slice(0, 7)
   const dataMonths = useMemo(() => [...new Set(allocations.map((a) => monthKey(a.date)))].sort().reverse(), [allocations])
-  const months = useMemo(() => [...new Set([curMonth, ...dataMonths])].sort().reverse(), [curMonth, dataMonths])
-  const [month, setMonth] = useState('')
+  const [month, setMonthRaw] = useState('')
+  const setMonth = setMonthRaw
+  const months = useMemo(() => [...new Set([curMonth, ...dataMonths, ...(month ? [month] : [])])].sort().reverse(), [curMonth, dataMonths, month])
   const effMonth = months.includes(month) ? month : (dataMonths[0] ?? curMonth)
+  const shiftMonth = (dir: -1 | 1) => { const [y, m] = effMonth.split('-').map(Number); const d = new Date(y, m - 1 + dir, 1); setMonth(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`) }
 
   const mAlloc = useMemo(() => allocations.filter((a) => monthKey(a.date) === effMonth), [allocations, effMonth])
 
@@ -189,27 +200,65 @@ export default function OperationsOverview() {
   }
 
   return (
-    <div className="page space-y-6">
-      <div className="flex flex-wrap items-center gap-3">
-        <p className="max-w-2xl text-sm text-status-neutral">
-          How the bussing actually ran — from what Bus Allocation records. Which weekdays are heaviest, how hard each
-          bus works, and the days that needed more buses than usual — so the next plan improves on this one.
-        </p>
-        <label className="ml-auto flex items-center gap-1.5 text-xs text-status-neutral">Month
-          <select value={effMonth} onChange={(e) => setMonth(e.target.value)} className="rounded-lg border border-black/15 bg-white px-3 py-2 text-sm font-medium text-navy outline-none focus:border-brand">
-            {months.length === 0 && <option value="">—</option>}
-            {months.map((m) => <option key={m} value={m}>{monthLabel(m)}</option>)}
-          </select>
-        </label>
+    <div className="page space-y-4">
+      <p className="max-w-3xl text-sm text-status-neutral">
+        How the bussing actually ran — from what <span className="font-medium text-navy">Bus Allocation</span> records. Which weekdays are heaviest,
+        how hard each bus works, and the days that needed more buses than usual — so the next plan improves on this one.
+      </p>
+
+      {/* Today at a glance */}
+      <div className="card flex flex-wrap items-center gap-x-6 gap-y-3 px-4 py-3">
+        <div className="flex items-center gap-2"><CalendarDays size={16} className="text-brand" /><span className="font-display text-sm font-bold text-navy">Today</span></div>
+        <div className="min-w-[220px] flex-1">
+          <ProgressBar total={Math.max(todayPlan, todayRuns.length)}
+            caption={<span><b className="text-navy">{todayRuns.length}</b> logged of <b className="text-navy">{todayPlan}</b> planned · {todayPax.toLocaleString()} passengers</span>}
+            segments={[
+              { n: Math.min(todayRuns.length, todayPlan), cls: 'bg-status-good', label: 'planned runs logged' },
+              { n: Math.max(0, todayRuns.length - todayPlan), cls: 'bg-brand', label: 'extra runs' },
+            ]} />
+        </div>
+        <div className="flex flex-wrap gap-3 text-xs font-medium">
+          <Link to="/operations/daily-plan" className="inline-flex items-center gap-1 text-brand hover:underline">Daily Plan <ArrowRight size={12} /></Link>
+          <Link to="/operations/allocation" className="inline-flex items-center gap-1 text-brand hover:underline">Bus Allocation <ArrowRight size={12} /></Link>
+          <Link to="/operations/verification" className="inline-flex items-center gap-1 text-brand hover:underline">Trip Verification <ArrowRight size={12} /></Link>
+        </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-        <KpiCard label="Runs" value={totals.runs.toLocaleString()} highlight sub={`${totals.pickups} ${TRIP_LABEL.pickup.toLowerCase()}s · ${totals.knockoffs} ${TRIP_LABEL.knockoff.toLowerCase()}s`} />
-        <KpiCard label="Runs per day" value={totals.avgRunsPerDay ? totals.avgRunsPerDay.toFixed(1) : '—'} sub={`${days.length} day${days.length === 1 ? '' : 's'} logged`} />
-        <KpiCard label="Peak day" value={totals.peak ? String(totals.peak.runs) : '—'} tone={totals.peak && totals.avgRunsPerDay && totals.peak.runs > totals.avgRunsPerDay * 1.3 ? 'warning' : 'neutral'} info="The single busiest day's run count — how far above normal the worst day sits." sub={totals.peak ? totals.peak.date : 'no data'} />
-        <KpiCard label="Passengers" value={totals.pax.toLocaleString()} sub={totals.runs ? `${Math.round(totals.pax / totals.runs)} per run` : '—'} />
-        <KpiCard label="Buses used" value={totals.buses ? String(totals.buses) : '—'} sub={`avg ${totals.avgBusesPerDay.toFixed(1)}/day`} />
-        <KpiCard label="Fleet utilisation" value={totals.utilisation != null ? `${Math.round(totals.utilisation * 100)}%` : '—'} tone={totals.utilisation == null ? 'neutral' : totals.utilisation > 0.9 ? 'warning' : 'good'} info={`Average buses used per day ÷ ${activeBuses} active buses. Consistently above ~90% means no slack for breakdowns.`} sub={`${activeBuses} active buses`} />
+      {/* Month */}
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="inline-flex items-stretch overflow-hidden rounded-lg border border-black/15 bg-white">
+          <button onClick={() => shiftMonth(-1)} className="px-2 py-1.5 text-navy hover:bg-canvas" title="Previous month"><ChevronLeft size={16} /></button>
+          <select value={effMonth} onChange={(e) => setMonth(e.target.value)} className="border-x border-black/10 bg-white px-2 py-1.5 text-sm font-semibold text-navy outline-none">
+            {months.map((m) => <option key={m} value={m}>{monthLabel(m)}</option>)}
+          </select>
+          <button onClick={() => shiftMonth(1)} className="px-2 py-1.5 text-navy hover:bg-canvas" title="Next month"><ChevronRight size={16} /></button>
+        </div>
+        {effMonth !== curMonth && <button onClick={() => setMonth(curMonth)} className="rounded-full border border-black/15 px-2.5 py-1 text-xs font-medium text-navy hover:bg-canvas">This month</button>}
+        <span className="text-xs text-status-neutral">{days.length} day{days.length === 1 ? '' : 's'} logged in {monthLabel(effMonth)}</span>
+      </div>
+
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+        <StatTile label="Runs" value={totals.runs.toLocaleString()} sub={`${totals.pickups} ${TRIP_LABEL.pickup.toLowerCase()}s · ${totals.knockoffs} ${TRIP_LABEL.knockoff.toLowerCase()}s`} />
+        <StatTile label="Runs per day" value={totals.avgRunsPerDay ? totals.avgRunsPerDay.toFixed(1) : '—'} sub={`${days.length} day${days.length === 1 ? '' : 's'} logged`} />
+        <StatTile label="Peak day" value={totals.peak ? String(totals.peak.runs) : '—'} tone={totals.peak && totals.avgRunsPerDay && totals.peak.runs > totals.avgRunsPerDay * 1.3 ? 'warning' : 'neutral'} title="The single busiest day's run count — how far above normal the worst day sits." sub={totals.peak ? totals.peak.date : 'no data'} />
+        <StatTile label="Passengers" value={totals.pax.toLocaleString()} sub={totals.runs ? `${Math.round(totals.pax / totals.runs)} per run` : '—'} />
+        <StatTile label="Buses used" value={totals.buses ? String(totals.buses) : '—'} sub={`avg ${totals.avgBusesPerDay.toFixed(1)}/day`}
+          onClick={() => document.getElementById('trips-by-bus')?.scrollIntoView({ behavior: 'smooth' })} title="See trips per bus" />
+        <StatTile label="Fleet utilisation" value={totals.utilisation != null ? `${Math.round(totals.utilisation * 100)}%` : '—'} tone={totals.utilisation == null ? 'neutral' : totals.utilisation > 0.9 ? 'warning' : 'good'} title={`Average buses used per day ÷ ${activeBuses} active buses. Consistently above ~90% means no slack for breakdowns.`} sub={`${activeBuses} active buses`} />
+      </div>
+
+      {(pressure.days.length > 0 || (totals.utilisation != null && totals.utilisation > 0.9)) && (
+        <AttentionStrip count={pressure.days.length}
+          hint={[
+            pressure.days.length && `day${pressure.days.length === 1 ? '' : 's'} needed more bussing than usual`,
+            totals.utilisation != null && totals.utilisation > 0.9 && `fleet at ${Math.round(totals.utilisation * 100)}% — little slack for breakdowns`,
+          ].filter(Boolean).join(' · ')}
+          action={pressure.days.length > 0 ? <button onClick={() => document.getElementById('pressure-days')?.scrollIntoView({ behavior: 'smooth' })} className="text-xs font-semibold text-brand hover:underline">Show them</button> : undefined} />
+      )}
+
+      {/* Trips per bus — day / week / month / quarter / year */}
+      <div id="trips-by-bus" className="scroll-mt-4">
+        <BusTripCounts allocations={allocations} vehicles={activeList} anchor={effMonth === curMonth ? todayISO : `${effMonth}-01`} defaultScope="month" branchLabel={branchLabel} />
       </div>
 
       <div className="grid gap-4 lg:grid-cols-2">
@@ -292,11 +341,7 @@ export default function OperationsOverview() {
           <div className="card p-5">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="font-display text-sm font-bold text-navy">The average schedule</h3>
-              <div className="ml-auto inline-flex overflow-hidden rounded-lg border border-black/15 text-[11px] font-medium">
-                {([['all', 'All'], ['pickup', 'Pickups'], ['knockoff', 'Knock-offs']] as const).map(([k, label]) => (
-                  <button key={k} onClick={() => setHeatType(k)} className={clsx('px-2.5 py-1', heatType === k ? 'bg-navy text-white' : 'bg-white text-status-neutral hover:text-navy')}>{label}</button>
-                ))}
-              </div>
+              <div className="ml-auto"><Segmented size="xs" options={[['all', 'All'], ['pickup', 'Pickups'], ['knockoff', 'Knock-offs']] as const} value={heatType} onChange={setHeatType} /></div>
             </div>
             <p className="mb-3 mt-0.5 text-[11px] text-status-neutral">Read a row left to right: that weekday's typical day, hour by hour (average runs). Darker = busier.</p>
             <div className="overflow-x-auto">
@@ -331,8 +376,8 @@ export default function OperationsOverview() {
 
       <div className="grid gap-4 lg:grid-cols-2">
         {/* Pressure days */}
-        <div className="card overflow-hidden">
-          <div className="flex items-center gap-2 border-b border-black/5 px-5 py-3.5">
+        <div id="pressure-days" className="card scroll-mt-4 overflow-hidden">
+          <div className="flex flex-wrap items-center gap-2 border-b border-black/5 px-5 py-3.5">
             <AlertTriangle size={16} className="text-[#8a6d10]" /><h3 className="font-display text-sm font-bold text-navy">Days that needed more bussing</h3>
             {pressure.threshold != null && <span className="text-xs text-status-neutral">runs-per-bus ≥ {pressure.threshold.toFixed(1)} (25% over the month's norm)</span>}
           </div>

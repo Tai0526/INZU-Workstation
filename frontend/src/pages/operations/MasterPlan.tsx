@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Plus, Trash2, Check, Copy, Undo2, Search, X, ArrowRight, CalendarRange } from 'lucide-react'
+import { Plus, Trash2, Check, Copy, Undo2, Search, X, ArrowRight, CalendarRange, History, RotateCcw, ChevronDown } from 'lucide-react'
 import clsx from 'clsx'
 import { useAuth } from '@/auth/AuthContext'
 import { BRANCHES } from '@/lib/roles'
@@ -15,6 +15,7 @@ import { useLocations } from '@/lib/operations/locations'
 import { DEFAULT_TO_LOCATION, TRIP_LABEL, type TripType } from '@/lib/operations/types'
 import {
   ALL_DAYS, DAY_SHORT, DAY_LONG, daysLabel, masterPlanStore, tripKey, useMasterPlan, weekdayOf, withGate, type MasterTripDraft,
+  useMasterPlanVersions, versionsFor, type MasterPlanVersion,
 } from '@/lib/operations/masterPlan'
 
 const GATE = DEFAULT_TO_LOCATION
@@ -52,6 +53,10 @@ export default function MasterPlan() {
   const dirty = rows !== null && strip(rows) !== strip(savedRows)
   const [error, setError] = useState('')
   const [copyOpen, setCopyOpen] = useState(false)
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [note, setNote] = useState('')
+  useMasterPlanVersions()
+  const history = versionsFor(branch)
   const [day, setDay] = useState<number | null>(null)
   const [q, setQ] = useState('')
   const [typeF, setTypeF] = useState<'' | TripType>('')
@@ -70,11 +75,12 @@ export default function MasterPlan() {
     const kept = draft.filter((r) => !isBlank(r))
     const bad = kept.filter((r) => !isReady(r))
     if (bad.length) return setError(`${bad.length} row${bad.length === 1 ? ' is' : 's are'} missing a bus, a place or its days — fill ${bad.length === 1 ? 'it' : 'them'} in or remove ${bad.length === 1 ? 'it' : 'them'}.`)
-    masterPlanStore.saveBranch(branch, kept.map(({ k: _k, ...r }) => r))
+    masterPlanStore.saveBranch(branch, kept.map(({ k: _k, ...r }) => r), note)
     setRows(null)
+    setNote('')
     setError('')
   }
-  function discard() { setRows(null); setError('') }
+  function discard() { setRows(null); setNote(''); setError('') }
 
   const perDay = (d: number) => draft.filter((r) => !isBlank(r) && r.days.includes(d)).length
   // Problems: a row missing something, or the same bus booked twice at one time on a shared day.
@@ -157,6 +163,7 @@ export default function MasterPlan() {
         <SearchBox value={q} onChange={setQ} placeholder="Search bus, place, driver, time…" />
         <Segmented options={[['', 'All types'], ['pickup', 'Pickups'], ['knockoff', 'Knock-offs']] as const} value={typeF} onChange={setTypeF} />
         {canPlan && <Button variant="secondary" onClick={() => setCopyOpen(true)}><Copy size={14} /> Copy from a day</Button>}
+        <Button variant="secondary" onClick={() => setHistoryOpen(true)}><History size={14} /> History{history.length ? ` · v${history[0].version}` : ''}</Button>
       </div>
       <FilterChips<Show> value={show} onChange={setShow} chips={[
         { key: 'all', label: 'All', count: total },
@@ -222,6 +229,7 @@ export default function MasterPlan() {
             <button onClick={() => addRow('pickup')} className="inline-flex items-center gap-1 rounded-lg border border-dashed border-navy/25 px-3 py-1.5 text-xs font-medium text-brand hover:border-brand"><Plus size={14} /> Pickup</button>
             <button onClick={() => addRow('knockoff')} className="inline-flex items-center gap-1 rounded-lg border border-dashed border-navy/25 px-3 py-1.5 text-xs font-medium text-brand hover:border-brand"><Plus size={14} /> Knock-off</button>
             <div className="ml-auto flex items-center gap-2">
+              {dirty && <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Why the change? (kept in History)" className="w-60 rounded-lg border border-black/15 bg-white px-3 py-2 text-sm text-navy outline-none focus:border-brand" />}
               {dirty && <span className="text-xs font-medium text-[#8a6d10]">Unsaved changes</span>}
               {dirty && <Button variant="secondary" onClick={discard}><Undo2 size={14} /> Discard</Button>}
               <Button onClick={save} disabled={!dirty}><Check size={15} /> Save Master Plan</Button>
@@ -252,6 +260,15 @@ export default function MasterPlan() {
           <p className="px-4 py-2 text-xs text-status-neutral">View only — Operations and Route Supervisors can edit the Master Plan.</p>
         </div>
       )}
+
+      {history.length > 0 && (
+        <p className="text-xs text-status-neutral">
+          Last changed by <b className="text-navy">{history[0].created_by || 'someone'}</b> on {fmtWhen(history[0].created_at)} — {history[0].summary}.{' '}
+          <button onClick={() => setHistoryOpen(true)} className="font-medium text-brand hover:underline">See all {history.length} versions</button>
+        </p>
+      )}
+      <HistoryModal open={historyOpen} onClose={() => setHistoryOpen(false)} versions={history} canRestore={canPlan && !dirty}
+        onRestore={(v) => { if (confirm(`Put version ${v.version} back as the Master Plan? The current plan stays in History.`)) { masterPlanStore.restore(v); setHistoryOpen(false) } }} />
 
       <CopyDayModal open={copyOpen} onClose={() => setCopyOpen(false)} branch={branch}
         existing={draft.filter((r) => !isBlank(r))}
@@ -298,6 +315,78 @@ function CopyDayModal({ open, onClose, branch, existing, onCopy }: {
             : `${fresh.length} of ${dayTrips.length} trips will be added${fresh.length < dayTrips.length ? ' (the rest are already in)' : ''}. You can adjust them before saving.`}
         </p>
       </div>
+    </Modal>
+  )
+}
+
+const fmtWhen = (iso: string) => { const d = new Date(iso); return isNaN(d.getTime()) ? (iso || '—') : d.toLocaleString('en', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) }
+
+// Every saved version of the Master Plan: who, when, why, what changed — and the plan as it was.
+function HistoryModal({ open, onClose, versions, canRestore, onRestore }: {
+  open: boolean; onClose: () => void; versions: MasterPlanVersion[]; canRestore: boolean; onRestore: (v: MasterPlanVersion) => void
+}) {
+  const [openId, setOpenId] = useState<string | null>(null)
+  const [tab, setTab] = useState<'changes' | 'plan'>('changes')
+  return (
+    <Modal open={open} onClose={onClose} size="lg" title="Master Plan history" subtitle="Every save is kept — who made it, when, why, and the whole plan as it was.">
+      {versions.length === 0 ? (
+        <p className="py-8 text-center text-sm text-status-neutral">No versions yet. The next save starts the history.</p>
+      ) : (
+        <ol className="relative space-y-2 border-l-2 border-black/10 pl-4">
+          {versions.map((v, i) => {
+            const isOpen = openId === v.id
+            return (
+              <li key={v.id} className="relative">
+                <span className={clsx('absolute -left-[23px] top-3 h-3 w-3 rounded-full border-2 border-white', i === 0 ? 'bg-brand' : 'bg-navy/30')} />
+                <div className={clsx('rounded-lg border', isOpen ? 'border-brand/40 bg-brand-tint/20' : 'border-black/10 bg-white')}>
+                  <button onClick={() => { setOpenId(isOpen ? null : v.id); setTab('changes') }} className="flex w-full flex-wrap items-center gap-x-2 gap-y-0.5 px-3 py-2 text-left">
+                    <span className="font-display text-sm font-bold text-navy">v{v.version}</span>
+                    {i === 0 && <span className="rounded-full bg-status-good/15 px-2 py-0.5 text-[10px] font-semibold text-status-good">Current</span>}
+                    <span className="text-xs text-status-neutral">{fmtWhen(v.created_at)} · <b className="text-navy">{v.created_by || 'Unknown'}</b></span>
+                    <span className="ml-auto text-xs text-status-neutral">{v.summary} · {v.trip_count} trips</span>
+                    <ChevronDown size={14} className={clsx('text-status-neutral transition', isOpen && 'rotate-180')} />
+                    {v.note && <span className="w-full text-xs italic text-navy">“{v.note}”</span>}
+                  </button>
+                  {isOpen && (
+                    <div className="border-t border-black/5 px-3 py-2">
+                      <div className="mb-2 flex items-center gap-2">
+                        <Segmented size="xs" options={[['changes', 'What changed'], ['plan', 'Plan at this version']] as const} value={tab} onChange={setTab} />
+                        {i > 0 && canRestore && <Button variant="secondary" className="ml-auto" onClick={() => onRestore(v)}><RotateCcw size={13} /> Restore this version</Button>}
+                      </div>
+                      {tab === 'changes' ? (
+                        v.changes.length ? (
+                          <ul className="max-h-60 space-y-1 overflow-y-auto text-xs text-navy">
+                            {v.changes.map((c, j) => <li key={j} className={clsx('rounded px-2 py-1', c.startsWith('Added') ? 'bg-status-good/10' : c.startsWith('Removed') ? 'bg-status-critical/10' : 'bg-canvas')}>{c}</li>)}
+                          </ul>
+                        ) : <p className="text-xs text-status-neutral">No trip-by-trip changes recorded for this version.</p>
+                      ) : (
+                        <div className="max-h-72 overflow-auto rounded border border-black/5">
+                          <table className="w-full text-left text-xs">
+                            <thead className="sticky top-0 bg-canvas text-status-neutral"><tr><th className="px-2 py-1.5 font-medium">Time</th><th className="px-2 py-1.5 font-medium">Type</th><th className="px-2 py-1.5 font-medium">Bus</th><th className="px-2 py-1.5 font-medium">Route</th><th className="px-2 py-1.5 font-medium">Driver</th><th className="px-2 py-1.5 font-medium">Days</th></tr></thead>
+                            <tbody>
+                              {v.trips.map((t) => (
+                                <tr key={t.id} className="border-t border-black/5">
+                                  <td className="px-2 py-1 font-semibold text-navy">{t.departure_time || '—'}</td>
+                                  <td className="px-2 py-1">{TRIP_LABEL[t.trip_type]}</td>
+                                  <td className="px-2 py-1 text-navy">{t.fleet_no}</td>
+                                  <td className="px-2 py-1">{t.from_location} → {t.to_location}</td>
+                                  <td className="px-2 py-1 text-status-neutral">{t.driver_name || 'Any'}</td>
+                                  <td className="px-2 py-1 text-status-neutral">{daysLabel(t.days ?? [])}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </li>
+            )
+          })}
+        </ol>
+      )}
+      {!canRestore && versions.length > 1 && <p className="mt-3 text-[11px] text-status-neutral">Save or discard your unsaved changes to restore an older version.</p>}
     </Modal>
   )
 }

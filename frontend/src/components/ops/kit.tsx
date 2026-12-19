@@ -94,10 +94,10 @@ const TILE: Record<Tone, [string, string]> = {
   critical: ['border-status-critical/30 bg-status-critical/5', 'text-status-critical'],
 }
 /** A summary figure. Give it onClick to make it a filter; `active` outlines it. */
-export function StatTile({ label, value, tone = 'neutral', active, onClick, title }: { label: string; value: ReactNode; tone?: Tone; active?: boolean; onClick?: () => void; title?: string }) {
+export function StatTile({ label, value, tone = 'neutral', active, onClick, title, sub }: { label: string; value: ReactNode; tone?: Tone; active?: boolean; onClick?: () => void; title?: string; sub?: ReactNode }) {
   const [box, text] = TILE[tone]
   const cls = clsx('rounded-xl border px-3 py-2 text-left transition', box, active && 'ring-2 ring-navy', onClick && 'hover:border-navy/40')
-  const body = <><div className={clsx('text-lg font-bold leading-none', text)}>{value}</div><div className="mt-0.5 text-[11px] text-status-neutral">{label}</div></>
+  const body = <><div className={clsx('text-lg font-bold leading-none', text)}>{value}</div><div className="mt-0.5 text-[11px] text-status-neutral">{label}</div>{sub != null && <div className="mt-0.5 truncate text-[10px] text-status-neutral/80">{sub}</div>}</>
   return onClick ? <button onClick={onClick} className={cls} title={title}>{body}</button> : <div className={cls} title={title}>{body}</div>
 }
 

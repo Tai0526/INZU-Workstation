@@ -80,7 +80,7 @@ export const masterPlanStore = {
    * changed (and deletes removed ones), so unchanged trips keep their audit stamp
    * and two planners editing different trips don't overwrite each other.
    */
-  saveBranch(branch: BranchCode, drafts: MasterTripDraft[]) {
+  saveBranch(branch: BranchCode, drafts: MasterTripDraft[], note = '') {
     const all = table.load()
     const prev = new Map(all.map((t) => [t.id, t]))
     const now = new Date().toISOString()
@@ -100,12 +100,68 @@ export const masterPlanStore = {
       }
       return { ...clean, id: newId(), branch, created_by: who, created_at: now, updated_by: who, updated_at: now }
     })
+    const before = all.filter((t) => t.branch === branch)
     table.commit([...all.filter((t) => t.branch !== branch), ...next])
+    recordVersion(branch, before, next, note, who, now)
+  },
+  /** Put an earlier version back. It is saved as a new version, so nothing is lost. */
+  restore(v: MasterPlanVersion) {
+    masterPlanStore.saveBranch(v.branch, v.trips.map(({ id, ...t }) => ({ ...t, id })), `Restored version ${v.version}`)
   },
   subscribe: table.subscribe,
 }
 
 export const useMasterPlan = () => useSyncExternalStore(table.subscribe, table.load, table.load)
+
+// ── Versions: every save is kept, with who, when, why and what changed ──
+export interface MasterPlanVersion {
+  id: string
+  branch: BranchCode
+  version: number
+  note: string // why it changed (optional, typed on save)
+  summary: string // "2 added · 1 removed · 3 changed"
+  changes: string[] // one line per trip that changed
+  trips: MasterTrip[] // the whole plan as saved
+  trip_count: number
+  created_by: string; created_at: string; updated_by: string; updated_at: string
+}
+// Own table `op_master_plan_versions` (migration 0011): insert-only on the server.
+const versions = createSyncTable<MasterPlanVersion>({ table: 'op_master_plan_versions', lsKey: 'inzu_op_master_plan_versions', seed: [] })
+export const useMasterPlanVersions = () => useSyncExternalStore(versions.subscribe, versions.load, versions.load)
+export const versionsFor = (branch: BranchCode) => versions.load().filter((v) => v.branch === branch).sort((a, b) => b.version - a.version)
+
+const tripName = (t: MasterTrip) => `${t.fleet_no} ${t.departure_time || '--:--'} ${t.trip_type === 'knockoff' ? 'knock-off' : 'pickup'} ${t.from_location} → ${t.to_location}`
+const FIELDS: [keyof MasterTrip, string][] = [['trip_type', 'type'], ['fleet_no', 'bus'], ['departure_time', 'time'], ['from_location', 'from'], ['to_location', 'to'], ['driver_name', 'driver']]
+/** What changed between two saves of a branch's plan, one line per trip. */
+export function diffPlans(before: MasterTrip[], after: MasterTrip[]) {
+  const old = new Map(before.map((t) => [t.id, t]))
+  const lines: string[] = []
+  let added = 0, removed = 0, changed = 0
+  for (const t of after) {
+    const o = old.get(t.id)
+    if (!o) { added++; lines.push(`Added ${tripName(t)} (${daysLabel(t.days ?? [])})`); continue }
+    const diffs = FIELDS.filter(([k]) => (o[k] ?? '') !== (t[k] ?? '')).map(([k, label]) => `${label} ${o[k] || '—'} → ${t[k] || '—'}`)
+    if (!sameDays(o.days ?? [], t.days ?? [])) diffs.push(`days ${daysLabel(o.days ?? [])} → ${daysLabel(t.days ?? [])}`)
+    if (diffs.length) { changed++; lines.push(`${tripName(o)}: ${diffs.join(', ')}`) }
+  }
+  const keep = new Set(after.map((t) => t.id))
+  for (const o of before) if (!keep.has(o.id)) { removed++; lines.push(`Removed ${tripName(o)}`) }
+  const summary = [added && `${added} added`, removed && `${removed} removed`, changed && `${changed} changed`].filter(Boolean).join(' · ') || 'No trip changes'
+  return { summary, lines, any: added + removed + changed > 0 }
+}
+
+function recordVersion(branch: BranchCode, before: MasterTrip[], after: MasterTrip[], note: string, who: string, now: string) {
+  const d = diffPlans(before, after)
+  const mine = versionsFor(branch)
+  if (!d.any && !note.trim()) return // nothing to keep
+  const last = mine[0]
+  const add: MasterPlanVersion[] = []
+  // First time versions are kept: also store how the plan looked before, as version 1.
+  if (!last && before.length) add.push({ id: newId(), branch, version: 1, note: 'Plan as it was before versions were kept', summary: 'Starting point', changes: [], trips: [...before].sort(byTime), trip_count: before.length, created_by: before[0].updated_by || 'Unknown', created_at: before.reduce((m, t) => (t.updated_at > m ? t.updated_at : m), ''), updated_by: who, updated_at: now })
+  const n = (last?.version ?? 0) + add.length + 1
+  add.push({ id: newId(), branch, version: n, note: note.trim(), summary: d.summary, changes: d.lines, trips: [...after].sort(byTime), trip_count: after.length, created_by: who, created_at: now, updated_by: who, updated_at: now })
+  versions.commit([...versions.load(), ...add])
+}
 
 // ── Daily Plan ↔ Master Plan ────────────────────────────────────────────
 
