@@ -1,7 +1,8 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   Plus, Pencil, Trash2, Upload, Download, CheckCircle2, AlertTriangle, UploadCloud, FileText, FileType, Mail,
   Clock, Users, Bus, Check, Minus, ArrowRightLeft, Lock, Satellite, Bot, EyeOff,
+  ChevronLeft, ChevronRight, ChevronDown, Search, X, Sunrise, Sun, Moon, AlarmClock,
 } from 'lucide-react'
 import { useAuth } from '@/auth/AuthContext'
 import { ROLES, BRANCHES, type BranchCode } from '@/lib/roles'
@@ -24,7 +25,54 @@ import { useRecipients, recipientsStore, isValidEmail } from '@/lib/reports/reci
 const inputCls = 'w-full rounded-lg border border-black/15 bg-white px-3 py-2 text-sm text-navy outline-none focus:border-brand'
 // Build <select> options, keeping a current value that's no longer in the list visible.
 const withCurrent = (val: string, opts: string[]) => (val && !opts.includes(val) ? [val, ...opts] : opts)
-const today = () => new Date().toISOString().slice(0, 10)
+// The site's calendar day (local time, not UTC — UTC is still "yesterday" until 02:00 CAT).
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` }
+const shiftDate = (iso: string, days: number) => { const [y, m, d] = iso.split('-').map(Number); return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10) }
+const toMin = (hm: string) => { const [h, m] = (hm || '0:0').split(':').map(Number); return (h || 0) * 60 + (m || 0) }
+const LATE_AFTER_MIN = 30 // a planned run this long past its time, not logged and not seen running, is "late"
+
+// Time-of-day groups for the board.
+const PERIODS = [
+  { key: 'morning', label: 'Morning', hint: 'before 12:00', icon: Sunrise },
+  { key: 'afternoon', label: 'Afternoon', hint: '12:00 – 17:00', icon: Sun },
+  { key: 'evening', label: 'Evening & night', hint: 'after 17:00', icon: Moon },
+  { key: 'none', label: 'No time set', hint: '', icon: Clock },
+] as const
+const periodOf = (hm: string) => (!hm ? 'none' : toMin(hm) < 12 * 60 ? 'morning' : toMin(hm) < 17 * 60 ? 'afternoon' : 'evening')
+
+type Show = 'all' | 'attention' | 'tolog' | 'logged' | 'unplanned' | 'verified'
+const SHOW_LABEL: Record<Show, string> = { all: 'All', attention: 'Needs attention', tolog: 'To log', logged: 'Logged', unplanned: 'Unplanned', verified: 'Verified' }
+// One trip of the day on the board, whatever it is: a planned trip (logged or not),
+// an unplanned logged run, or a run only Geotab saw.
+type ItemBase = { key: string; time: string; type: TripType; text: string; attention: boolean; late: boolean; verified: boolean; group: 'tolog' | 'logged' | 'unplanned' }
+type Item = ItemBase & (
+  | { kind: 'plan'; trip: DailyPlanTrip; actual?: Allocation; check?: TripCheck }
+  | { kind: 'run'; run: Allocation; check?: TripCheck }
+  | { kind: 'geo'; check: TripCheck })
+
+/** Excel / PDF / Word / Email behind one button. */
+function ExportMenu({ items }: { items: { label: string; icon: ReactNode; onClick: () => void }[] }) {
+  const [open, setOpen] = useState(false)
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!open) return
+    const close = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false) }
+    document.addEventListener('mousedown', close)
+    return () => document.removeEventListener('mousedown', close)
+  }, [open])
+  return (
+    <div ref={ref} className="relative">
+      <Button variant="secondary" onClick={() => setOpen((o) => !o)}><Download size={15} /> Export <ChevronDown size={14} className={open ? 'rotate-180 transition' : 'transition'} /></Button>
+      {open && (
+        <div className="absolute left-0 z-30 mt-1 w-48 sm:left-auto sm:right-0 overflow-hidden rounded-lg border border-black/10 bg-white py-1 shadow-lg">
+          {items.map((it) => (
+            <button key={it.label} onClick={() => { setOpen(false); it.onClick() }} className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-navy hover:bg-canvas">{it.icon} {it.label}</button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
 const nowHM = () => { const d = new Date(); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` }
 // Mine entry points — the fixed end of every run (the other end is a searchable place).
 const GATES = [DEFAULT_TO_LOCATION, 'TWE']
@@ -207,47 +255,159 @@ export default function BusAllocation() {
     ? new Date(Number(monthOfDate.slice(0, 4)), Number(monthOfDate.slice(5, 7)) - 1, 1).toLocaleDateString('en', { month: 'long', year: 'numeric' })
     : 'all time'
 
-  const stat = (label: string, value: number | string, tone: 'neutral' | 'good' | 'warning' = 'neutral') => (
-    <div className={`rounded-xl border px-3 py-2 ${tone === 'warning' ? 'border-status-warning/40 bg-status-warning/10' : tone === 'good' ? 'border-status-good/30 bg-status-good/5' : 'border-black/10 bg-white'}`}>
+  // ── The board: every trip of the day as one item ─────────────────────────
+  const [view, setView] = useState<'board' | 'buses'>('board')
+  const [q, setQ] = useState('')
+  const [show, setShow] = useState<Show>('all')
+  const [typeF, setTypeF] = useState<'' | TripType>('')
+  const [tick, setTick] = useState(0) // re-evaluate "late" / "next" every minute
+  useEffect(() => { const t = setInterval(() => setTick((n) => n + 1), 60_000); return () => clearInterval(t) }, [])
+  const nowMin = useMemo(() => {
+    const td = today()
+    if (date < td) return Infinity // a past day: anything still unlogged is late
+    if (date > td) return -Infinity
+    const d = new Date(); return d.getHours() * 60 + d.getMinutes()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [date, tick])
+
+  const items = useMemo<Item[]>(() => {
+    const out: Item[] = []
+    const txt = (...xs: (string | undefined | null)[]) => xs.filter(Boolean).join(' ').toLowerCase()
+    for (const t of dayPlan) {
+      const actual = actualByPlan.get(t.id), check = planCheck.get(t.id)
+      const ranWaiting = check?.status === 'pending' && !!check.detected
+      const late = !actual && !ranWaiting && !!t.departure_time && nowMin >= toMin(t.departure_time) + LATE_AFTER_MIN
+      const attention = actual
+        ? actual.source === 'auto' || check?.status === 'logged_not_seen'
+        : late || ranWaiting || ['not_run', 'other_bus', 'ran_not_logged'].includes(check?.status ?? '')
+      out.push({ kind: 'plan', key: t.id, trip: t, actual, check, time: t.departure_time, type: t.trip_type, late, attention,
+        verified: check?.status === 'confirmed', group: actual ? 'logged' : 'tolog',
+        text: txt(t.fleet_no, t.driver_name, t.from_location, t.to_location, actual?.fleet_no, actual?.driver_name, actual?.notes) })
+    }
+    for (const a of unplanned) {
+      const check = runCheck.get(a.id)
+      out.push({ kind: 'run', key: a.id, run: a, check, time: a.departure_time, type: a.trip_type, late: false,
+        attention: a.source === 'auto' || check?.status === 'logged_not_seen', verified: check?.status === 'confirmed', group: 'unplanned',
+        text: txt(a.fleet_no, a.driver_name, a.location, a.notes) })
+    }
+    for (const c of geoRuns) {
+      out.push({ kind: 'geo', key: c.id, check: c, time: c.planned_time, type: (c.trip_type || 'pickup') as TripType, late: false,
+        attention: true, verified: false, group: 'unplanned', text: txt(c.fleet_no, c.route) })
+    }
+    return out.sort((a, b) => (a.time || '99').localeCompare(b.time || '99'))
+  }, [dayPlan, actualByPlan, planCheck, unplanned, runCheck, geoRuns, nowMin])
+
+  const SHOW: Record<Show, (i: Item) => boolean> = {
+    all: () => true, attention: (i) => i.attention, tolog: (i) => i.group === 'tolog', logged: (i) => i.group === 'logged',
+    unplanned: (i) => i.group === 'unplanned', verified: (i) => i.verified,
+  }
+  const ql = q.trim().toLowerCase()
+  const base = items.filter((i) => (!typeF || i.type === typeF) && (!ql || i.text.includes(ql)))
+  const countOf = (k: Show) => base.filter(SHOW[k]).length
+  const shown = base.filter(SHOW[show])
+  const attentionItems = show === 'all' ? shown.filter((i) => i.attention) : []
+  const boardItems = show === 'all' ? shown.filter((i) => !i.attention) : shown
+  const groups = PERIODS.map((p) => ({ ...p, items: boardItems.filter((i) => periodOf(i.time) === p.key) })).filter((g) => g.items.length)
+  // The next planned run due (today only), highlighted so it's easy to find.
+  const nextKey = Number.isFinite(nowMin)
+    ? items.find((i) => i.kind === 'plan' && !i.actual && !i.late && !!i.time && toMin(i.time) >= nowMin - LATE_AFTER_MIN)?.key
+    : undefined
+  const filtering = show !== 'all' || !!typeF || !!ql
+  const clearFilters = () => { setShow('all'); setTypeF(''); setQ('') }
+
+  // Progress of the day's plan.
+  const autoPlan = loggedPlan.filter((t) => isAuto(actualByPlan.get(t.id))).length
+  const verifiedPlan = loggedPlan.filter((t) => planCheck.get(t.id)?.status === 'confirmed' && !isAuto(actualByPlan.get(t.id))).length
+  const otherLogged = loggedCount - autoPlan - verifiedPlan
+  const lateCount = items.filter((i) => i.late).length
+  const pct = (n: number) => `${dayPlan.length ? (n / dayPlan.length) * 100 : 0}%`
+
+  const renderItem = (i: Item) =>
+    i.kind === 'plan' ? <PlanCard key={i.key} trip={i.trip} actual={i.actual} check={i.check} late={i.late} next={i.key === nextKey} canPlan={canPlan} isAdmin={isAdmin} branch={branch} date={date} vehicles={vehicles} drivers={drivers} />
+      : i.kind === 'run' ? <ActualCard key={i.key} run={i.run} check={i.check} canPlan={canPlan} onEdit={() => setRunModal({ open: true, editing: i.run })} />
+        : <GeotabRunCard key={i.key} check={i.check} canPlan={canPlan} onLog={() => logGeotabRun(i.check)} />
+  const grid = 'grid grid-cols-1 items-start gap-3 sm:grid-cols-2 lg:grid-cols-3'
+
+  const stat = (label: string, value: number | string, tone: 'neutral' | 'good' | 'warning', target?: Show) => {
+    const active = target && show === target && target !== 'all'
+    const cls = `rounded-xl border px-3 py-2 text-left transition ${tone === 'warning' ? 'border-status-warning/40 bg-status-warning/10' : tone === 'good' ? 'border-status-good/30 bg-status-good/5' : 'border-black/10 bg-white'} ${active ? 'ring-2 ring-navy' : ''} ${target ? 'hover:border-navy/40' : ''}`
+    const body = <>
       <div className={`text-lg font-bold leading-none ${tone === 'warning' ? 'text-[#8a6d10]' : tone === 'good' ? 'text-status-good' : 'text-navy'}`}>{value}</div>
       <div className="mt-0.5 text-[11px] text-status-neutral">{label}</div>
-    </div>
-  )
+    </>
+    return target
+      ? <button key={label} onClick={() => { setView('board'); setShow(show === target ? 'all' : target) }} className={cls} title={`Show ${SHOW_LABEL[target].toLowerCase()}`}>{body}</button>
+      : <div key={label} className={cls}>{body}</div>
+  }
 
   return (
     <div className="page space-y-4">
       <p className="max-w-2xl text-sm text-status-neutral">
         Log each run <span className="font-medium text-navy">as it happens</span> — tap a planned trip and enter the passenger count.
-        It's the live result of <span className="font-medium text-navy">Daily Plan</span>, so you can see at a glance what ran, what didn't, and any changes.
+        Geotab checks every run, so anything that needs a look rises to the top.
       </p>
 
-      {/* Date + summary */}
+      {/* Day + view */}
       <div className="flex flex-wrap items-center gap-2">
-        <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className="rounded-lg border border-black/15 bg-white px-3 py-2 text-sm text-navy outline-none focus:border-brand" />
-        {date === today() && <span className="rounded-full bg-status-good/10 px-2 py-0.5 text-xs font-medium text-status-good">Today</span>}
+        <div className="inline-flex items-stretch overflow-hidden rounded-lg border border-black/15 bg-white">
+          <button onClick={() => setDate((d) => shiftDate(d, -1))} className="px-2 text-navy hover:bg-canvas" title="Previous day"><ChevronLeft size={16} /></button>
+          <input type="date" value={date} onChange={(e) => e.target.value && setDate(e.target.value)} className="border-x border-black/10 px-2 py-2 text-sm text-navy outline-none" />
+          <button onClick={() => setDate((d) => shiftDate(d, 1))} className="px-2 text-navy hover:bg-canvas" title="Next day"><ChevronRight size={16} /></button>
+        </div>
+        {date === today()
+          ? <span className="rounded-full bg-status-good/10 px-2 py-0.5 text-xs font-medium text-status-good">Today</span>
+          : <button onClick={() => setDate(today())} className="rounded-full border border-black/15 px-2.5 py-0.5 text-xs font-medium text-navy hover:bg-canvas">Back to today</button>}
+        <div className="ml-auto inline-flex overflow-hidden rounded-lg border border-black/15 text-xs">
+          {([['board', 'Runs'], ['buses', 'Trips by bus']] as const).map(([k, l]) => (
+            <button key={k} onClick={() => setView(k)} className={`px-3 py-1.5 font-semibold ${view === k ? 'bg-navy text-white' : 'bg-white text-navy hover:bg-canvas'}`}>{l}</button>
+          ))}
+        </div>
       </div>
+
       <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
-        {stat('Planned', dayPlan.length)}
-        {stat('Logged', loggedCount, loggedCount > 0 ? 'good' : 'neutral')}
-        {stat('Not yet run', missingCount, missingCount > 0 ? 'warning' : 'neutral')}
-        {stat('Verified by Geotab', verifiedCount, verifiedCount > 0 ? 'good' : 'neutral')}
-        {stat('Unplanned', unplanned.length + geoRuns.length, unplanned.length + geoRuns.length > 0 ? 'warning' : 'neutral')}
+        {stat('Planned', dayPlan.length, 'neutral', 'all')}
+        {stat('Logged', loggedCount, loggedCount > 0 ? 'good' : 'neutral', 'logged')}
+        {stat('Not yet run', missingCount, missingCount > 0 ? 'warning' : 'neutral', 'tolog')}
+        {stat('Verified', verifiedCount, verifiedCount > 0 ? 'good' : 'neutral', 'verified')}
+        {stat('Unplanned', unplanned.length + geoRuns.length, unplanned.length + geoRuns.length > 0 ? 'warning' : 'neutral', 'unplanned')}
         {stat('Passengers', totalPax, 'good')}
       </div>
+
+      {/* Progress of the plan */}
+      {dayPlan.length > 0 && (
+        <div>
+          <div className="flex h-2 overflow-hidden rounded-full bg-black/[0.06]">
+            <div className="bg-status-good" style={{ width: pct(verifiedPlan) }} title={`${verifiedPlan} verified by Geotab`} />
+            <div className="bg-status-good/45" style={{ width: pct(otherLogged) }} title={`${otherLogged} logged, not verified (yet)`} />
+            <div className="bg-brand/60" style={{ width: pct(autoPlan) }} title={`${autoPlan} auto-logged`} />
+            <div className="bg-status-warning" style={{ width: pct(lateCount) }} title={`${lateCount} late`} />
+          </div>
+          <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-status-neutral">
+            <span><b className="text-navy">{loggedCount} of {dayPlan.length}</b> planned logged</span>
+            <span className="inline-flex items-center gap-1"><i className="h-2 w-2 rounded-full bg-status-good" /> {verifiedPlan} verified</span>
+            {otherLogged > 0 && <span className="inline-flex items-center gap-1"><i className="h-2 w-2 rounded-full bg-status-good/45" /> {otherLogged} not verified</span>}
+            {autoPlan > 0 && <span className="inline-flex items-center gap-1"><i className="h-2 w-2 rounded-full bg-brand/60" /> {autoPlan} auto-logged</span>}
+            {lateCount > 0 && <span className="inline-flex items-center gap-1 font-medium text-[#8a6d10]"><i className="h-2 w-2 rounded-full bg-status-warning" /> {lateCount} late</span>}
+          </div>
+        </div>
+      )}
 
       {/* Actions */}
       <div className="flex flex-wrap gap-2">
         {canPlan && <Button onClick={() => setRunModal({ open: true, editing: null })}><Plus size={15} /> Add run</Button>}
         {canPlan && <Button variant="secondary" onClick={() => setMultiOpen(true)}><Plus size={15} /> Add many</Button>}
         {canPlan && <Button variant="secondary" onClick={() => setImportOpen(true)}><Upload size={15} /> Upload</Button>}
-        <Button variant="secondary" onClick={() => exportAllocations(dayRuns, branchLabel)}><Download size={15} /> Excel</Button>
-        <Button variant="secondary" onClick={() => downloadTablePdf(allocPdf(date, branchLabel, pickups, knockoffs, plannedIds))}><FileText size={15} /> PDF</Button>
-        <Button variant="secondary" onClick={() => exportReportWord(allocReport(date, branchLabel, pickups, knockoffs, plannedIds))}><FileType size={15} /> Word</Button>
-        <Button variant="secondary" onClick={() => setEmailOpen(true)}><Mail size={15} /> Email</Button>
+        <div className="sm:ml-auto">
+          <ExportMenu items={[
+            { label: 'Excel', icon: <Download size={14} />, onClick: () => exportAllocations(dayRuns, branchLabel) },
+            { label: 'PDF', icon: <FileText size={14} />, onClick: () => downloadTablePdf(allocPdf(date, branchLabel, pickups, knockoffs, plannedIds)) },
+            { label: 'Word', icon: <FileType size={14} />, onClick: () => exportReportWord(allocReport(date, branchLabel, pickups, knockoffs, plannedIds)) },
+            { label: 'Email', icon: <Mail size={14} />, onClick: () => setEmailOpen(true) },
+          ]} />
+        </div>
       </div>
 
-      {/* Plan-driven live board: Planned (to log) → Unplanned → Logged */}
-      {dayPlan.length === 0 && dayRuns.length === 0 ? (
+      {view === 'board' && (dayPlan.length === 0 && dayRuns.length === 0 && geoRuns.length === 0 ? (
         <div className="card flex flex-col items-center gap-2 py-12 text-center text-sm text-status-neutral">
           <Bus size={26} className="text-status-neutral/60" />
           No plan for {date}. Set the day's intended trips in <span className="font-medium text-navy">Operations → Daily Plan</span>, then log them here as buses move
@@ -255,41 +415,63 @@ export default function BusAllocation() {
         </div>
       ) : (
         <div className="space-y-5">
-          {dayPlan.length > 0 && (
-            <Section title="Planned runs — to log" hint={pendingPlan.length ? `${pendingPlan.length} to log` : 'all logged'}>
-              {pendingPlan.length === 0 ? (
-                <p className="text-sm text-status-neutral">Every planned run is logged — see <span className="font-medium text-navy">Logged runs</span> below. {canPlan && 'Use "Add run" for any bus that ran but wasn\'t planned.'}</p>
-              ) : (
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                  {pendingPlan.map((t) => <PlanCard key={t.id} trip={t} actual={actualByPlan.get(t.id)} check={planCheck.get(t.id)} canPlan={canPlan} isAdmin={isAdmin} branch={branch} date={date} vehicles={vehicles} drivers={drivers} />)}
-                </div>
-              )}
-            </Section>
+          {/* Search + filters */}
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative min-w-[200px] flex-1 sm:max-w-xs">
+                <Search size={15} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-status-neutral" />
+                <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search bus, driver, place…" className="w-full rounded-lg border border-black/15 bg-white py-2 pl-8 pr-8 text-sm text-navy outline-none focus:border-brand" />
+                {q && <button onClick={() => setQ('')} className="absolute right-2 top-1/2 -translate-y-1/2 text-status-neutral hover:text-navy" title="Clear search"><X size={14} /></button>}
+              </div>
+              <div className="inline-flex overflow-hidden rounded-lg border border-black/15 text-xs">
+                {([['', 'All types'], ['pickup', 'Pickups'], ['knockoff', 'Knock-offs']] as const).map(([k, l]) => (
+                  <button key={k} onClick={() => setTypeF(k)} className={`px-2.5 py-2 font-medium ${typeF === k ? 'bg-navy text-white' : 'bg-white text-navy hover:bg-canvas'}`}>{l}</button>
+                ))}
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(Object.keys(SHOW_LABEL) as Show[]).map((k) => {
+                const n = countOf(k), on = show === k
+                return (
+                  <button key={k} onClick={() => setShow(k)} className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium ${on ? 'bg-navy text-white'
+                    : k === 'attention' && n > 0 ? 'border border-status-warning/50 bg-status-warning/10 text-[#8a6d10]' : 'border border-black/15 bg-white text-navy hover:bg-canvas'}`}>
+                    {k === 'attention' && <AlertTriangle size={11} />}{SHOW_LABEL[k]} · {n}
+                  </button>
+                )
+              })}
+              {filtering && <button onClick={clearFilters} className="ml-1 text-xs font-medium text-brand hover:underline">Clear · {shown.length} of {items.length}</button>}
+            </div>
+          </div>
+
+          {attentionItems.length > 0 && (
+            <div className="rounded-xl border border-status-warning/40 bg-status-warning/[0.06] p-3">
+              <h3 className="mb-2 flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-sm font-semibold text-[#8a6d10]">
+                <span className="inline-flex items-center gap-1.5 self-center whitespace-nowrap"><AlertTriangle size={15} /> Needs attention · {attentionItems.length}</span>
+                <span className="text-xs font-normal">late, not logged, auto-logged without a real count, or not seen by Geotab</span>
+              </h3>
+              <div className={grid}>{attentionItems.map(renderItem)}</div>
+            </div>
           )}
 
-          <Section title="Unplanned runs" hint={unplanned.length + geoRuns.length ? `${unplanned.length} logged${geoRuns.length ? ` · ${geoRuns.length} seen by Geotab, not logged` : ''}` : 'none'}>
-            {unplanned.length === 0 && geoRuns.length === 0 ? (
-              <p className="text-sm text-status-neutral">No unplanned runs. {canPlan && 'Use "Add run" if a bus runs that wasn\'t planned.'}</p>
-            ) : (
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {geoRuns.map((c) => <GeotabRunCard key={c.id} check={c} canPlan={canPlan} onLog={() => logGeotabRun(c)} />)}
-                {unplanned.map((a) => <ActualCard key={a.id} run={a} check={runCheck.get(a.id)} canPlan={canPlan} onEdit={() => setRunModal({ open: true, editing: a })} />)}
-              </div>
-            )}
-          </Section>
-
-          {loggedPlan.length > 0 && (
-            <Section title="Logged runs" hint={`${loggedPlan.length} final`}>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {loggedPlan.map((t) => <PlanCard key={t.id} trip={t} actual={actualByPlan.get(t.id)} check={planCheck.get(t.id)} canPlan={canPlan} isAdmin={isAdmin} branch={branch} date={date} vehicles={vehicles} drivers={drivers} />)}
-              </div>
+          {groups.map((g) => (
+            <Section key={g.key} title={<span className="inline-flex items-center gap-1.5"><g.icon size={15} className="text-status-neutral" /> {g.label}</span>} hint={`${g.hint ? g.hint + ' · ' : ''}${g.items.length} trip${g.items.length === 1 ? '' : 's'}`}>
+              <div className={grid}>{g.items.map(renderItem)}</div>
             </Section>
+          ))}
+
+          {shown.length === 0 && (
+            <div className="card px-4 py-10 text-center text-sm text-status-neutral">
+              No trips match. <button onClick={clearFilters} className="font-medium text-brand hover:underline">Clear filters</button>
+            </div>
+          )}
+          {show === 'all' && !filtering && attentionItems.length === 0 && boardItems.length > 0 && boardItems.every((i) => i.group !== 'tolog') && (
+            <p className="text-sm text-status-good">Every planned run is logged and nothing needs attention.</p>
           )}
         </div>
-      )}
+      ))}
 
       {/* Trips by bus — each logged run counts as one trip */}
-      <div className="card overflow-hidden">
+      {view === 'buses' && <div className="card overflow-hidden">
         <div className="flex flex-wrap items-center gap-2 border-b border-black/5 px-5 py-3">
           <Bus size={16} className="text-brand" />
           <h3 className="font-display text-sm font-bold text-navy">Trips by bus</h3>
@@ -306,7 +488,7 @@ export default function BusAllocation() {
         {tripCounts.length === 0 ? (
           <p className="px-5 py-8 text-center text-sm text-status-neutral">No trips logged for {scopeLabel}.</p>
         ) : (
-          <div className="max-h-72 overflow-auto">
+          <div className="max-h-[32rem] overflow-auto">
             <table className="w-full text-left text-sm">
               <thead className="sticky top-0 z-10 bg-canvas text-status-neutral">
                 <tr>
@@ -340,7 +522,7 @@ export default function BusAllocation() {
             </table>
           </div>
         )}
-      </div>
+      </div>}
 
       <MultiRunModal open={multiOpen} onClose={() => setMultiOpen(false)} branch={branch} date={date} vehicles={vehicles} drivers={drivers} locations={locations} />
       <RunModal state={runModal} onClose={() => setRunModal({ open: false, editing: null })} branch={branch} date={date} vehicles={vehicles} drivers={drivers} locations={locations} />
@@ -352,7 +534,7 @@ export default function BusAllocation() {
   )
 }
 
-function Section({ title, hint, children }: { title: string; hint?: string; children: React.ReactNode }) {
+function Section({ title, hint, children }: { title: ReactNode; hint?: string; children: ReactNode }) {
   return (
     <div>
       <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold text-navy">{title}{hint && <span className="text-xs font-normal text-status-neutral">· {hint}</span>}</h3>
@@ -370,17 +552,17 @@ function TypePill({ type }: { type: TripType }) {
 /** Under an auto-logged run: why it's there, and whether the passenger count is real yet. */
 function AutoNote({ run }: { run: Allocation }) {
   if (run.source === 'auto') return (
-    <div className="flex items-start gap-1.5 rounded-lg bg-brand-tint/60 px-2 py-1.5 text-[11px] text-brand">
-      <Bot size={12} className="mt-px shrink-0" /> Logged by the system from Geotab. Passengers = the bus's seats until someone enters the real count.
-    </div>
+    <span className="inline-flex items-center gap-1 text-[11px] text-brand" title="Logged by the system from Geotab. Passengers = the bus's seats until someone enters the real count.">
+      <Bot size={12} className="shrink-0" /> Seat count, not counted
+    </span>
   )
   if (run.source === 'auto_corrected') return (
-    <div className="flex items-center gap-1.5 text-[11px] text-status-neutral"><Check size={12} className="text-status-good" /> Passenger count entered by <span className="font-medium text-navy">{run.updated_by}</span></div>
+    <span className="inline-flex min-w-0 items-center gap-1 truncate text-[11px] text-status-neutral"><Check size={12} className="shrink-0 text-status-good" /> Count by <span className="truncate font-medium text-navy">{run.updated_by}</span></span>
   )
   return null
 }
 
-function PlanCard({ trip, actual, check, canPlan, isAdmin, branch, date, vehicles, drivers }: { trip: DailyPlanTrip; actual?: Allocation; check?: TripCheck; canPlan: boolean; isAdmin: boolean; branch: BranchCode; date: string; vehicles: any[]; drivers: any[] }) {
+function PlanCard({ trip, actual, check, late, next, canPlan, isAdmin, branch, date, vehicles, drivers }: { trip: DailyPlanTrip; actual?: Allocation; check?: TripCheck; late?: boolean; next?: boolean; canPlan: boolean; isAdmin: boolean; branch: BranchCode; date: string; vehicles: any[]; drivers: any[] }) {
   // `check` = Geotab's verdict on this planned trip (from the trip-check job), if any.
   const [open, setOpen] = useState(false)
   const [detail, setDetail] = useState(false)
@@ -420,7 +602,8 @@ function PlanCard({ trip, actual, check, canPlan, isAdmin, branch, date, vehicle
   }
 
   return (
-    <div className={`rounded-xl border p-3 ${actual ? 'border-status-good/40 bg-status-good/[0.04]' : 'border-black/10 bg-white'}`}>
+    <div className={`rounded-xl border p-3 ${actual ? 'border-status-good/40 bg-status-good/[0.04]'
+      : late ? 'border-status-warning/60 bg-white' : next ? 'border-brand bg-white ring-2 ring-brand/25' : 'border-black/10 bg-white'}`}>
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <TypePill type={trip.trip_type} />
         <span className="inline-flex items-center gap-1 text-xs text-status-neutral"><Clock size={12} /> {trip.departure_time || '—'}</span>
@@ -430,7 +613,9 @@ function PlanCard({ trip, actual, check, canPlan, isAdmin, branch, date, vehicle
               : check && check.status !== 'pending' ? <StatusPill status={check.status} />
                 : <span className="inline-flex items-center gap-1 text-xs font-medium text-status-good"><CheckCircle2 size={13} /> Logged</span>
           ) : check?.status === 'pending' && check.detected ? <StatusPill status="pending" label={`Ran · log by ${addHours(trip.departure_time, 3)}`} />
-            : check && check.status !== 'pending' ? <StatusPill status={check.status} /> : null}
+            : check && check.status !== 'pending' ? <StatusPill status={check.status} />
+              : late ? <span className="inline-flex items-center gap-1 rounded-full bg-status-warning/20 px-2 py-0.5 text-[11px] font-semibold text-[#8a6d10]"><AlarmClock size={11} /> Late</span>
+                : next ? <span className="rounded-full bg-brand px-2 py-0.5 text-[11px] font-semibold text-white">Next</span> : null}
         </span>
       </div>
       <div className="mt-2 flex items-center gap-2">
@@ -449,13 +634,16 @@ function PlanCard({ trip, actual, check, canPlan, isAdmin, branch, date, vehicle
             {busChanged && <span className="inline-flex items-center gap-1 rounded bg-status-warning/15 px-1.5 py-0.5 text-[11px] text-[#8a6d10]"><ArrowRightLeft size={11} /> bus {actual.fleet_no} (planned {trip.fleet_no})</span>}
             {driverChanged && <span className="rounded bg-status-warning/15 px-1.5 py-0.5 text-[11px] text-[#8a6d10]">driver {actual.driver_name}</span>}
           </div>
-          {actual.notes && <div className="text-xs text-status-neutral">{isAuto(actual) ? '' : 'Reason: '}<span className="font-medium text-navy">{actual.notes}</span></div>}
-          <AutoNote run={actual} />
-          <div className="flex items-center gap-2 pt-0.5">
-            <span className="inline-flex items-center gap-1 rounded-full bg-navy/5 px-2 py-0.5 text-[11px] font-medium text-navy"><Lock size={11} /> Final</span>
-            {needsCount && canPlan ? <button onClick={begin} className="ml-auto text-xs font-semibold text-brand hover:underline">Enter real count</button>
-              : isAdmin && <button onClick={begin} className="ml-auto text-xs font-medium text-brand hover:underline">Correct (admin)</button>}
-          </div>
+          {actual.notes && !isAuto(actual) && <div className="text-xs text-status-neutral">Reason: <span className="font-medium text-navy">{actual.notes}</span></div>}
+          {/* Logged runs are final; only the admin can correct one (or anyone who can plan, for an auto-logged count). */}
+          {(needsCount && canPlan) || isAdmin ? (
+            <div className="flex items-center gap-2">
+              <AutoNote run={actual} />
+              {needsCount && canPlan
+                ? <button onClick={begin} className="ml-auto shrink-0 rounded-md bg-brand px-2 py-1 text-xs font-semibold text-white hover:bg-brand/90">Enter real count</button>
+                : <button onClick={begin} className="ml-auto inline-flex shrink-0 items-center gap-1 text-xs font-medium text-brand hover:underline"><Lock size={11} /> Correct (admin)</button>}
+            </div>
+          ) : <AutoNote run={actual} />}
         </div>
       )}
 
@@ -514,6 +702,7 @@ function ActualCard({ run, check, canPlan, onEdit }: { run: Allocation; check?: 
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <TypePill type={run.trip_type} />
         <span className="inline-flex items-center gap-1 text-xs text-status-neutral"><Clock size={12} /> {run.departure_time || '—'}</span>
+        <span className="text-[11px] font-semibold text-[#8a6d10]">Unplanned</span>
         <span className="ml-auto shrink-0">
           {isAuto(run) ? <StatusPill status="auto_logged" /> : check && check.status !== 'pending' ? <StatusPill status={check.status} /> : null}
         </span>
@@ -526,12 +715,14 @@ function ActualCard({ run, check, canPlan, onEdit }: { run: Allocation; check?: 
       <div className="mt-0.5 text-xs text-status-neutral">{run.location || '—'}</div>
       {detail && <GeotabDetail check={check} />}
       <div className="mt-2 space-y-1.5 border-t border-black/5 pt-2">
-        {run.notes && <div className="text-xs font-medium text-navy">{run.notes}</div>}
-        <AutoNote run={run} />
+        {run.notes && !isAuto(run) && <div className="text-xs text-status-neutral">Note: <span className="font-medium text-navy">{run.notes}</span></div>}
         <div className="flex items-center gap-3 text-sm">
-          <span className="inline-flex items-center gap-1 font-semibold text-navy"><Users size={14} className="text-status-neutral" /> {run.passengers ?? '—'} pax</span>
+          <span className="inline-flex shrink-0 items-center gap-1 font-semibold text-navy"><Users size={14} className="text-status-neutral" /> {run.passengers ?? '—'} pax</span>
+          <AutoNote run={run} />
+        </div>
+        <div className="flex items-center gap-3">
           {canPlan && (run.source === 'auto'
-            ? <button onClick={onEdit} className="text-xs font-semibold text-brand hover:underline">Enter real count</button>
+            ? <button onClick={onEdit} className="rounded-md bg-brand px-2 py-1 text-xs font-semibold text-white hover:bg-brand/90">Enter real count</button>
             : <button onClick={onEdit} className="text-xs font-medium text-brand hover:underline"><Pencil size={12} className="mr-1 inline" />Edit</button>)}
           {canPlan && <button onClick={() => confirm(isAuto(run) ? 'Remove this auto-logged run? The system will not add it again.' : 'Remove this run?') && allocationsStore.remove(run.id)} className="ml-auto text-xs font-medium text-status-critical hover:underline"><Trash2 size={12} className="mr-1 inline" />Remove</button>}
         </div>
