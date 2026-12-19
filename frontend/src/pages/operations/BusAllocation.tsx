@@ -28,7 +28,8 @@ const inputCls = 'w-full rounded-lg border border-black/15 bg-white px-3 py-2 te
 // Build <select> options, keeping a current value that's no longer in the list visible.
 const withCurrent = (val: string, opts: string[]) => (val && !opts.includes(val) ? [val, ...opts] : opts)
 const today = localToday
-const LATE_AFTER_MIN = 30 // a planned run this long past its time, not logged and not seen running, is "late"
+const LATE_AFTER_MIN = 5 // a planned run more than this past its time, not logged and not seen running, is "late"
+const ON_TIME_MIN = 5 // leaving within this many minutes either side of the planned time is on time
 
 type Show = 'all' | 'attention' | 'tolog' | 'logged' | 'unplanned' | 'verified'
 const SHOW_LABEL: Record<Show, string> = { all: 'All', attention: 'Needs attention', tolog: 'To log', logged: 'Logged', unplanned: 'Unplanned', verified: 'Verified' }
@@ -66,6 +67,30 @@ type RunModalState = { open: boolean; editing: Allocation | null; prefill?: Allo
 function seenLine(c: TripCheck) {
   const d = c.detected!
   return `${d.fleet} left ${d.from} ${siteHM(d.depart, true)}, reached ${d.to} ${siteHM(d.arrive, true)}`
+}
+/** When the bus actually moved: the time stored on the run, else what Geotab saw. */
+const movedOf = (run?: Allocation, check?: TripCheck) => run?.moved_time || (check?.detected ? siteHM(check.detected.depart) : '')
+/** "On time" within ±5 min of the planned time, else how early or late it left. */
+function Timing({ planned, moved }: { planned: string; moved: string }) {
+  if (!planned || !moved) return null
+  const m = (hm: string) => { const [h, x] = hm.split(':').map(Number); return h * 60 + x }
+  let d = m(moved) - m(planned)
+  if (d > 720) d -= 1440; if (d < -720) d += 1440 // across midnight
+  const cls = 'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold'
+  if (Math.abs(d) <= ON_TIME_MIN) return <span className={`${cls} bg-status-good/15 text-status-good`} title={`Left ${moved}, planned ${planned}`}>On time</span>
+  return d > 0
+    ? <span className={`${cls} bg-status-warning/20 text-[#8a6d10]`} title={`Left ${moved}, planned ${planned}`}><AlarmClock size={11} /> {d} min late</span>
+    : <span className={`${cls} bg-brand-tint text-brand`} title={`Left ${moved}, planned ${planned}`}>{-d} min early</span>
+}
+/** "Planned 16:10 · moved 16:12" with the on-time tag. */
+function PlannedMoved({ planned, moved }: { planned: string; moved: string }) {
+  return (
+    <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-status-neutral">
+      <Clock size={12} /> Planned <b className="text-navy">{planned || '—'}</b>
+      {moved && <>· moved <b className="text-navy">{moved}</b></>}
+      <Timing planned={planned} moved={moved} />
+    </span>
+  )
 }
 /** The Geotab time beside a verdict; tap for the exact times. */
 function GeotabTime({ check, open, onToggle }: { check?: TripCheck; open: boolean; onToggle: () => void }) {
@@ -226,7 +251,7 @@ export default function BusAllocation() {
     for (const t of dayPlan) {
       const actual = actualByPlan.get(t.id), check = planCheck.get(t.id)
       const ranWaiting = check?.status === 'pending' && !!check.detected
-      const late = !actual && !ranWaiting && !!t.departure_time && nowMin >= toMin(t.departure_time) + LATE_AFTER_MIN
+      const late = !actual && !ranWaiting && !!t.departure_time && nowMin > toMin(t.departure_time) + LATE_AFTER_MIN
       const attention = actual
         ? actual.source === 'auto' || check?.status === 'logged_not_seen'
         : late || ranWaiting || ['not_run', 'other_bus', 'ran_not_logged'].includes(check?.status ?? '')
@@ -525,13 +550,16 @@ function PlanCard({ trip, actual, check, late, next, canPlan, isAdmin, branch, d
         <GeotabTime check={check} open={detail} onToggle={() => setDetail((d) => !d)} />
       </div>
       <div className="mt-0.5 text-xs text-status-neutral">{trip.from_location || '—'} → {trip.to_location || '—'}</div>
+      {!actual && check?.detected && <div className="mt-1"><PlannedMoved planned={trip.departure_time} moved={movedOf(undefined, check)} /></div>}
       {detail && <GeotabDetail check={check} />}
 
       {actual && !open && (
         <div className="mt-2 space-y-1.5 border-t border-black/5 pt-2">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
             <span className="inline-flex items-center gap-1 font-semibold text-navy"><Users size={14} className="text-status-neutral" /> {actual.passengers ?? '—'} pax</span>
-            <span className="inline-flex items-center gap-1 text-status-neutral"><Clock size={12} /> {actual.departure_time || '—'}</span>
+            {movedOf(actual, check)
+              ? <PlannedMoved planned={trip.departure_time} moved={movedOf(actual, check)} />
+              : <span className="inline-flex items-center gap-1 text-status-neutral"><Clock size={12} /> {actual.departure_time || '—'}</span>}
             {busChanged && <span className="inline-flex items-center gap-1 rounded bg-status-warning/15 px-1.5 py-0.5 text-[11px] text-[#8a6d10]"><ArrowRightLeft size={11} /> bus {actual.fleet_no} (planned {trip.fleet_no})</span>}
             {driverChanged && <span className="rounded bg-status-warning/15 px-1.5 py-0.5 text-[11px] text-[#8a6d10]">driver {actual.driver_name}</span>}
           </div>
@@ -602,7 +630,7 @@ function ActualCard({ run, check, canPlan, onEdit }: { run: Allocation; check?: 
     <div className="rounded-xl border border-status-warning/30 bg-status-warning/[0.04] p-3">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <TypePill type={run.trip_type} />
-        <span className="inline-flex items-center gap-1 text-xs text-status-neutral"><Clock size={12} /> {run.departure_time || '—'}</span>
+        <span className="inline-flex items-center gap-1 text-xs text-status-neutral"><Clock size={12} /> {isAuto(run) ? 'Moved ' : ''}{run.departure_time || '—'}</span>
         <span className="text-[11px] font-semibold text-[#8a6d10]">Unplanned</span>
         <span className="ml-auto shrink-0">
           {isAuto(run) ? <StatusPill status="auto_logged" /> : check && check.status !== 'pending' ? <StatusPill status={check.status} /> : null}

@@ -218,6 +218,29 @@ export function detectRuns(movements: Movement[], rules: Rule[], utcOffset = 2):
   return out
 }
 
+/** Rules strict enough for a bus that is normally on other work (an excluded bus):
+ *  only runs that start in a gate collection area or end in a gate drop-off area. */
+export const strictRules = (rules: Rule[]) => rules.filter((r) => (r.from_areas?.length ?? 0) > 0 || (r.to_areas?.length ?? 0) > 0)
+
+/**
+ * Enterprise buses carry employees on past the gate to the mine (or quarry). A
+ * pickup that reaches the gate and goes straight on to another place of work is
+ * shown as reaching that place; a knock-off from the gate that came straight from
+ * one is shown as leaving it. Times stay the gate times, so a run keeps its id.
+ */
+export function extendThroughGate(runs: DetectedRun[], movements: Movement[], places: PlaceDef[] = [], maxGapMinutes = 45): DetectedRun[] {
+  const work = new Set(places.filter((p) => p.kind === 'work').map((p) => p.place))
+  const gap = (a: string, b: string) => (Date.parse(b) - Date.parse(a)) / 60000
+  return runs.map((r) => {
+    if (r.trip_type === 'pickup') {
+      const on = movements.find((m) => m.fleet === r.fleet && m.from === r.to && work.has(m.to) && m.to !== r.to && gap(r.arrive, m.depart) >= 0 && gap(r.arrive, m.depart) <= maxGapMinutes)
+      return on ? { ...r, to: on.to, arrive: on.arrive } : r
+    }
+    const came = movements.find((m) => m.fleet === r.fleet && m.to === r.from && work.has(m.from) && m.from !== r.from && gap(m.arrive, r.depart) >= 0 && gap(m.arrive, r.depart) <= maxGapMinutes)
+    return came ? { ...r, from: came.from } : r
+  })
+}
+
 // ── Fleet numbers ───────────────────────────────────────────────────────────
 /**
  * Geotab calls a bus "TRIBS INZ067 TPT INZU" or "INZ226"; the Workstation says
@@ -246,6 +269,9 @@ export interface VerifyInput {
   rules?: Rule[]
   /** Places with their Workstation names, so "Musele Junction (Kisasa)" in the plan matches a run to Kisasa. */
   places?: PlaceDef[]
+  /** Buses normally on other work (OMEGA, Solwezi…). Their runs only count when they
+   *  stand in for a planned trip or are in the plan themselves; otherwise they're ignored. */
+  excluded?: Set<string>
 }
 
 /** lowercase Workstation location or place name → the place names (lowercase) it can mean. */
@@ -373,9 +399,12 @@ export function verifyDay(input: VerifyInput): Check[] {
     })
   }
 
-  // Whatever Geotab saw that nothing claimed.
+  // Whatever Geotab saw that nothing claimed — except an excluded bus's own work.
+  const plannedBuses = new Set(plan.map((p) => canonFleet(p.fleet_no)))
   for (const x of runs) {
     if (x.claimed) continue
+    const f = canonFleet(x.r.fleet)
+    if (input.excluded?.has(f) && !plannedBuses.has(f)) continue
     out.push({
       id: `${date}|geotab|${canonFleet(x.r.fleet)}|${x.r.depart}`, kind: 'geotab', plan_trip_id: '', allocation_id: '',
       fleet_no: x.r.fleet, trip_type: x.r.trip_type, planned_time: siteHM(x.r.depart, off), route: `${x.r.from} → ${x.r.to}`,

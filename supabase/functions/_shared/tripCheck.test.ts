@@ -3,7 +3,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  buildScope, visitsOf, movementsOf, detectRuns, verifyDay, canonFleet, inWindow,
+  buildScope, visitsOf, movementsOf, detectRuns, verifyDay, canonFleet, inWindow, extendThroughGate, strictRules,
   type GeotabZone, type Area, type PlaceDef, type Rule, type GpsPt, type PlanTrip, type LoggedRun,
 } from './tripCheck.ts'
 
@@ -210,4 +210,34 @@ test('a Workstation name like "Musele Junction (Kisasa)" matches a run Geotab sa
   const nsh: PlanTrip[] = [{ id: 'N1', fleet_no: 'INZ 131', trip_type: 'knockoff', from_location: 'Main Mine Gate', to_location: 'Nshinengeni', departure_time: '07:00' }]
   const out2 = verifyDay({ date: '2026-12-21', nowIso: at('23:00'), plan: nsh, logged: [], detected, reporting, rules, places: ps })
   assert.equal(out2[0].status, 'no_rule')
+})
+
+test('an excluded bus counts only when it stands in for a planned trip', () => {
+  // INZ 300 is planned 08:00 Gate → Kisasa but silent; INZ 130 (OMEGA) runs it instead.
+  const pl: PlanTrip[] = [{ id: 'X1', fleet_no: 'INZ 120', trip_type: 'knockoff', from_location: 'Main Mine Gate', to_location: 'Kisasa', departure_time: '08:00' }]
+  const omega = runsOf('INZ 130', drive('07:55', 5, 30, GATE, KISASA))   // covers X1
+  const omega2 = runsOf('INZ 130', drive('06:00', 5, 30, GATE, LUMWANA)) // its own work: ignored
+  const rep = new Set([...reporting, 'INZ130'])
+  const out = verifyDay({ date: '2026-12-21', nowIso: at('23:00'), plan: pl, logged: [], detected: [...omega, ...omega2], reporting: rep, excluded: new Set(['INZ130']) })
+  assert.equal(out.find((c) => c.plan_trip_id === 'X1')!.status, 'other_bus')
+  assert.equal(out.filter((c) => c.kind === 'geotab').length, 0)
+  // Strict rules keep only the gate-area ones.
+  assert.ok(strictRules(rules).every((r) => r.from_areas.length || r.to_areas.length))
+})
+
+test('an Enterprise pickup that goes on past the gate shows it reached Enterprise', () => {
+  const mv = [
+    { fleet: 'INZ 121', depart: at('05:00'), arrive: at('05:30'), from: 'Kisasa', to: 'Main Mine Gate', fromAreas: [], toAreas: [] },
+    { fleet: 'INZ 121', depart: at('05:40'), arrive: at('06:20'), from: 'Main Mine Gate', to: 'Enterprise Mine', fromAreas: [], toAreas: [] },
+    { fleet: 'INZ 121', depart: at('17:00'), arrive: at('17:40'), from: 'Enterprise Mine', to: 'Main Mine Gate', fromAreas: [], toAreas: [] },
+    { fleet: 'INZ 121', depart: at('17:50'), arrive: at('18:20'), from: 'Main Mine Gate', to: 'Kisasa', fromAreas: [], toAreas: [] },
+  ]
+  const runs = [
+    { ...mv[0], trip_type: 'pickup' as const, rule_id: 'P', rule_name: 'p' },
+    { ...mv[3], trip_type: 'knockoff' as const, rule_id: 'K', rule_name: 'k' },
+  ]
+  const ps: PlaceDef[] = [...places, { place: 'Enterprise Mine', kind: 'work', zones: [] }]
+  const [pu, ko] = extendThroughGate(runs, mv, ps)
+  assert.equal(pu.to, 'Enterprise Mine'); assert.equal(pu.depart, at('05:00')); assert.equal(pu.arrive, at('06:20'))
+  assert.equal(ko.from, 'Enterprise Mine'); assert.equal(ko.depart, at('17:50')) // keeps its gate time (and id)
 })

@@ -27,7 +27,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { GeotabClient, allDevicesByFleet, gpsOf, opDayWindow, zonesOf } from '../_shared/geotab.ts'
 import {
-  buildScope, canonFleet, detectRuns, movementsOf, shownName, siteDate, siteHM, siteMinutes, verifyDay, visitsOf,
+  buildScope, canonFleet, detectRuns, extendThroughGate, movementsOf, shownName, strictRules, siteDate, siteHM, siteMinutes, verifyDay, visitsOf,
   type Check, type DetectedRun, type LoggedRun, type PlanTrip, type PlaceDef, type Rule,
 } from '../_shared/tripCheck.ts'
 
@@ -128,7 +128,9 @@ Deno.serve(async (req: Request) => {
         const fleets = new Set<string>()
         for (const t of [...plan, ...logged]) if (t.fleet_no) fleets.add(canonFleet(t.fleet_no))
         for (const [f, v] of vehByFleet) if ((v.type ?? 'bus') === 'bus' && v.status !== 'disposed') fleets.add(f)
-        for (const f of excluded) fleets.delete(f)
+        // Excluded buses are still watched, but only for gate pickups / knock-offs, in
+        // case they covered for (or swapped with) a planned bus. See verifyDay.
+        for (const f of excluded) if (vehByFleet.has(f) || fleets.has(f)) fleets.add(f)
 
         const reporting = new Set<string>()
         const detected: DetectedRun[] = []
@@ -143,11 +145,13 @@ Deno.serve(async (req: Request) => {
             }
             if (pts.length > 1) reporting.add(f)
             const name = vehByFleet.get(f)?.fleet_no ?? f
-            detected.push(...detectRuns(movementsOf(name, visitsOf(pts, scope, 10, name)), rules, OFFSET))
+            const moves = movementsOf(name, visitsOf(pts, scope, 10, name))
+            const runs = detectRuns(moves, excluded.has(f) ? strictRules(rules) : rules, OFFSET)
+            detected.push(...extendThroughGate(runs, moves, placeDefs))
           }))
         }
 
-        const checks = verifyDay({ date, nowIso, plan, logged, detected, reporting, utcOffset: OFFSET, rules, places: placeDefs })
+        const checks = verifyDay({ date, nowIso, plan, logged, detected, reporting, utcOffset: OFFSET, rules, places: placeDefs, excluded })
 
         // ── Auto-log runs nobody logged within 3 hours ───────────────────
         //  • planned, its own bus ran it            → logged against the plan
@@ -185,7 +189,9 @@ Deno.serve(async (req: Request) => {
             id, branch, date, trip_type: p?.trip_type ?? d.trip_type,
             driver_name: p && c.status !== 'other_bus' ? p.driver_name ?? '' : '',
             fleet_no: veh?.fleet_no ?? busName, reg_no: veh?.reg_plate || (p && c.status !== 'other_bus' ? p.reg_no : '') || '',
-            route_id: '', location: p ? `${p.from_location} → ${p.to_location}` : `${fromName} → ${toName}`, departure_time: time,
+            route_id: '', location: p ? `${p.from_location} → ${p.to_location}` : `${fromName} → ${toName}`,
+            // A planned run keeps its planned time; when the bus actually moved is kept beside it.
+            departure_time: p?.departure_time || time, moved_time: time,
             passengers: veh?.capacity ?? null, planned_km: 0, plan_trip_id: p?.id ?? null, source: 'auto', notes,
             created_by: SYSTEM, created_at: nowIso, updated_by: SYSTEM, updated_at: nowIso,
           }, { onConflict: 'id', ignoreDuplicates: true })

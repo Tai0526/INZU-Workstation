@@ -42,6 +42,9 @@ export interface Allocation extends Audited {
   // 'auto_corrected' = an auto-logged run a person has since corrected.
   // Only set by the server job, so writing it needs migration 0010.
   source?: '' | 'auto' | 'auto_corrected'
+  // When Geotab saw the bus actually leave (HH:MM). Set by the trip check (migration 0014);
+  // an auto-logged planned run keeps the planned time in departure_time.
+  moved_time?: string
 }
 export type AllocationInput = Omit<Allocation, 'id' | 'created_by' | 'created_at' | 'updated_by' | 'updated_at'>
 
