@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Plus, Pencil, Trash2, Download, FileText, ArrowRight, Bus, Clock, Check, MapPin, X, Search, CalendarRange, Repeat } from 'lucide-react'
+import { Plus, Pencil, Trash2, Download, FileText, ArrowRight, Bus, Clock, Check, MapPin, X, Search, CalendarRange, Repeat, ChevronDown } from 'lucide-react'
+import { AttentionStrip, DayNav, ExportMenu, FilterChips, IssueTag, PeriodHeading, PeriodRow, SearchBox, Segmented, StatTile, periodOf, type PeriodKey } from '@/components/ops/kit'
 import clsx from 'clsx'
 import { useAuth } from '@/auth/AuthContext'
 import { ROLES, BRANCHES, type BranchCode } from '@/lib/roles'
@@ -79,6 +80,7 @@ export default function DailyPlan() {
   const [placesOpen, setPlacesOpen] = useState(false)
   const [error, setError] = useState('')
   const [swap, setSwap] = useState<SwapAsk | null>(null)
+  const [sheetOpen, setSheetOpen] = useState<boolean | null>(null) // null = decide from the day (open when empty)
 
   const trips = useMemo(
     () => plan.filter((t) => t.branch === branch && t.date === date).sort((a, b) => (a.departure_time || '').localeCompare(b.departure_time || '')),
@@ -99,11 +101,12 @@ export default function DailyPlan() {
       return { ...core, reg_no: t.reg_no, masterId: t.id, origin: core, reason: '', note: '' }
     })
     setRows((rs) => [...rs.filter((r) => !isBlankRow(r)), ...add])
+    setSheetOpen(true)
     setError('')
   }
   // The sheet belongs to one date — a new date starts a fresh sheet.
   const [sheetDate, setSheetDate] = useState(date)
-  if (sheetDate !== date) { setSheetDate(date); setRows([blankRow(defaultType), blankRow(defaultType), blankRow(defaultType)]); setSwap(null); setError('') }
+  if (sheetDate !== date) { setSheetDate(date); setRows([blankRow(defaultType), blankRow(defaultType), blankRow(defaultType)]); setSwap(null); setError(''); setSheetOpen(null) }
   const showReasonCol = rows.some((r) => r.origin)
 
   // Find a trip: free-text search + Time / Type / Bus / Route / Driver filters.
@@ -123,7 +126,26 @@ export default function DailyPlan() {
   const hasNoTime = trips.some((t) => !t.departure_time)
   const hasNoDriver = trips.some((t) => !t.driver_name)
 
-  const shown = useMemo(() => {
+  // Problems in the day's plan: the same bus or driver twice at one time, no driver, no time.
+  const issues = useMemo(() => {
+    const m = new Map<string, string[]>()
+    const add = (id: string, msg: string) => m.set(id, [...(m.get(id) ?? []), msg])
+    const clash = (key: (t: DailyPlanTrip) => string, what: string) => {
+      const g = new Map<string, DailyPlanTrip[]>()
+      for (const t of trips) { const k = key(t); if (k) g.set(k, [...(g.get(k) ?? []), t]) }
+      for (const list of g.values()) if (list.length > 1) for (const t of list) add(t.id, `${what} twice at ${t.departure_time}`)
+    }
+    clash((t) => (t.fleet_no && t.departure_time ? `${t.fleet_no}|${t.departure_time}` : ''), 'Bus')
+    clash((t) => (t.driver_name && t.departure_time ? `${t.driver_name}|${t.departure_time}` : ''), 'Driver')
+    for (const t of trips) { if (!t.driver_name) add(t.id, 'No driver'); if (!t.departure_time) add(t.id, 'No time') }
+    return m
+  }, [trips])
+  type Show = 'all' | 'attention' | 'changed'
+  const [show, setShow] = useState<Show>('all')
+  const [moreFilters, setMoreFilters] = useState(false) // phones: dropdown filters fold behind a button
+  const isChanged = (t: DailyPlanTrip) => !!t.notes
+
+  const base = useMemo(() => {
     const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean)
     return trips.filter((t) => {
       if (fTime && (fTime === NONE ? !!t.departure_time : t.departure_time !== fTime)) return false
@@ -139,6 +161,25 @@ export default function DailyPlan() {
       return true
     })
   }, [trips, q, fTime, fType, fBus, fRoute, fDriver])
+  const shown = show === 'attention' ? base.filter((t) => issues.has(t.id)) : show === 'changed' ? base.filter(isChanged) : base
+  const anyFilter = filtering || show !== 'all'
+  function clearAll() { clearFilters(); setShow('all') }
+  const attentionCount = trips.filter((t) => issues.has(t.id)).length
+  const issueSummary = (() => {
+    const all = [...issues.values()].flat()
+    const n = (pre: string) => new Set(trips.filter((t) => issues.get(t.id)?.some((x) => x.startsWith(pre))).map((t) => t.id)).size
+    return [
+      n('Bus twice') && `${n('Bus twice')} trips share a bus at the same time`,
+      n('Driver twice') && `${n('Driver twice')} trips share a driver at the same time`,
+      n('No driver') && `${n('No driver')} without a driver`,
+      n('No time') && `${n('No time')} without a time`,
+    ].filter(Boolean).join(' · ') || (all.length ? 'check the highlighted trips' : '')
+  })()
+  // Group the (time-sorted) list by time of day.
+  const groups = (['morning', 'afternoon', 'evening', 'none'] as PeriodKey[]).map((k) => ({ key: k, items: shown.filter((t) => periodOf(t.departure_time) === k) })).filter((g) => g.items.length)
+  // The planning sheet folds away once the day has trips, so the plan itself is in view.
+  const sheetHasWork = rows.some((r) => !isBlankRow(r))
+  const sheetShown = sheetOpen ?? (trips.length === 0 || sheetHasWork)
 
   const pickups = shown.filter((t) => t.trip_type !== 'knockoff')
   const knockoffs = shown.filter((t) => t.trip_type === 'knockoff')
@@ -204,33 +245,40 @@ export default function DailyPlan() {
     downloadTablePdf({ title: `Daily Movement Plan — ${branchLabel}`, subtitle: `${date} · ${shown.length} trips${filtering ? ' (filtered)' : ''}`, tables, landscape: true, filename: `Daily Plan - ${branchLabel} - ${date}.pdf` })
   }
 
-  const stat = (label: string, value: number) => (
-    <div className="rounded-xl border border-black/10 bg-white px-3 py-2"><div className="text-lg font-bold leading-none text-navy">{value}</div><div className="mt-0.5 text-[11px] text-status-neutral">{label}</div></div>
+  const actions = (t: DailyPlanTrip, big = false) => canPlan && (
+    <div className="flex justify-end gap-1">
+      <button onClick={() => setEditing(t)} className={clsx('rounded-md text-status-neutral hover:bg-canvas hover:text-navy', big ? 'p-2' : 'p-1.5')} title="Edit"><Pencil size={big ? 15 : 14} /></button>
+      <button onClick={() => confirm('Remove this trip?') && dailyPlanStore.remove(t.id)} className={clsx('rounded-md text-status-neutral hover:bg-status-critical/10 hover:text-status-critical', big ? 'p-2' : 'p-1.5')} title="Remove"><Trash2 size={big ? 15 : 14} /></button>
+    </div>
   )
+  const issueTags = (t: DailyPlanTrip) => issues.get(t.id)?.map((x) => <IssueTag key={x}>{x}</IssueTag>)
 
   return (
     <div className="page space-y-4">
       <p className="max-w-3xl text-sm text-status-neutral">
-        Plan the day's <span className="font-medium text-navy">intended movements</span> — usually for <span className="font-medium text-navy">tomorrow</span>, from the office.
-        Set each row's bus, where it goes from → to, the time, and whether it's a pickup or knock-off (the Main Mine Gate end fills in automatically).
-        <span className="font-medium text-navy"> Bus Allocation</span> then records what actually ran against this plan.
+        Plan the day's <span className="font-medium text-navy">intended movements</span> — usually for <span className="font-medium text-navy">tomorrow</span>.
+        Load the <Link to="/operations/master-plan" className="font-medium text-brand hover:underline">Master Plan</Link>, change only what's different, and save.
+        <span className="font-medium text-navy"> Bus Allocation</span> then records what actually ran.
       </p>
 
-      {/* Date + summary + export */}
+      {/* Day + export */}
       <div className="flex flex-wrap items-center gap-2">
-        <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className="rounded-lg border border-black/15 bg-white px-3 py-2 text-sm text-navy outline-none focus:border-brand" />
-        <button onClick={() => setDate(todayISO())} className={clsx('rounded-full px-2.5 py-1 text-xs font-medium', date === todayISO() ? 'bg-navy text-white' : 'border border-black/15 bg-white text-navy hover:bg-canvas')}>Today</button>
-        <button onClick={() => setDate(tomorrowISO())} className={clsx('rounded-full px-2.5 py-1 text-xs font-medium', date === tomorrowISO() ? 'bg-navy text-white' : 'border border-black/15 bg-white text-navy hover:bg-canvas')}>Tomorrow</button>
+        <DayNav date={date} onChange={setDate} shortcuts={[{ label: 'Today', date: todayISO() }, { label: 'Tomorrow', date: tomorrowISO() }]} />
         <span className="text-sm font-medium text-navy">{prettyDate(date)}</span>
-        <div className="ml-auto flex gap-2">
-          <Button variant="secondary" onClick={() => exportDailyPlan(shown, branchLabel)} disabled={shown.length === 0}><Download size={15} /> Excel</Button>
-          <Button variant="secondary" onClick={exportPdf} disabled={shown.length === 0}><FileText size={15} /> PDF</Button>
+        <div className="sm:ml-auto">
+          <ExportMenu disabled={shown.length === 0} items={[
+            { label: 'Excel', icon: <Download size={14} />, onClick: () => exportDailyPlan(shown, branchLabel) },
+            { label: 'PDF', icon: <FileText size={14} />, onClick: exportPdf },
+          ]} />
         </div>
       </div>
-      <div className="grid grid-cols-3 gap-2 sm:max-w-md">
-        {stat(filtering ? `Trips (of ${trips.length})` : 'Trips', shown.length)}
-        {stat('Pickups', pickups.length)}
-        {stat('Knock-offs', knockoffs.length)}
+
+      <div className="grid grid-cols-3 gap-2 sm:grid-cols-5">
+        <StatTile label="Trips" value={trips.length} onClick={clearAll} active={false} />
+        <StatTile label="Pickups" value={trips.filter((t) => t.trip_type !== 'knockoff').length} onClick={() => setFType(fType === 'pickup' ? '' : 'pickup')} active={fType === 'pickup'} />
+        <StatTile label="Knock-offs" value={trips.filter((t) => t.trip_type === 'knockoff').length} onClick={() => setFType(fType === 'knockoff' ? '' : 'knockoff')} active={fType === 'knockoff'} />
+        <StatTile label="Changed from Master" value={trips.filter(isChanged).length} onClick={() => setShow(show === 'changed' ? 'all' : 'changed')} active={show === 'changed'} />
+        <StatTile label="Needs attention" value={attentionCount} tone={attentionCount ? 'warning' : 'neutral'} onClick={() => setShow(show === 'attention' ? 'all' : 'attention')} active={show === 'attention'} />
       </div>
 
       {/* Master Plan prefill */}
@@ -248,27 +296,29 @@ export default function DailyPlan() {
           <CalendarRange size={18} className="shrink-0 text-brand" />
           <div className="min-w-[200px] flex-1 text-sm text-navy">
             <b>Master Plan has {masterForDay.length} trip{masterForDay.length === 1 ? '' : 's'} for {weekdayName}.</b>{' '}
-            {toLoad.length === masterForDay.length ? 'Load them onto the sheet below, change only what is different today, then save.' : `${toLoad.length} ${toLoad.length === 1 ? 'is' : 'are'} not in this day's plan yet.`}
+            {toLoad.length === masterForDay.length ? 'Load them, change only what is different today, then save.' : `${toLoad.length} ${toLoad.length === 1 ? 'is' : 'are'} not in this day's plan yet.`}
           </div>
-          <Button onClick={loadMaster}><CalendarRange size={15} /> Load {toLoad.length} trip{toLoad.length === 1 ? '' : 's'} onto the sheet</Button>
+          <Button onClick={loadMaster}><CalendarRange size={15} /> Load {toLoad.length} trip{toLoad.length === 1 ? '' : 's'}</Button>
         </div>
       ))}
 
-      {/* Planner grid — desktop-first, fill a sheet of trips and save once */}
+      {/* Planning sheet — folds away once the day has trips */}
       {canPlan && (
         <div className="card p-4">
-          <div className="mb-3 flex flex-wrap items-center gap-2">
-            <h3 className="font-display text-sm font-bold text-navy">Plan trips for {prettyDate(date)}</h3>
-            <span className="text-xs text-status-neutral">New rows:</span>
-            <div className="inline-flex overflow-hidden rounded-lg border border-black/15">
-              {(['pickup', 'knockoff'] as TripType[]).map((t) => (
-                <button key={t} onClick={() => chooseDefault(t)} className={clsx('px-3 py-1.5 text-xs font-semibold transition-colors', defaultType === t ? 'bg-navy text-white' : 'bg-white text-navy hover:bg-canvas')}>{TRIP_LABEL[t]}</button>
-              ))}
-            </div>
-            <Button variant="secondary" onClick={() => setPlacesOpen(true)}><MapPin size={14} /> Manage places</Button>
-            <span className="ml-auto text-xs text-status-neutral">{readyRows.length} ready</span>
+          <div className={clsx('flex flex-wrap items-center gap-2', sheetShown && 'mb-3')}>
+            <button onClick={() => setSheetOpen(!sheetShown)} className="inline-flex items-center gap-1.5 font-display text-sm font-bold text-navy">
+              <ChevronDown size={16} className={clsx('transition', !sheetShown && '-rotate-90')} /> Plan trips for {prettyDate(date)}
+            </button>
+            {!sheetShown && <span className="text-xs text-status-neutral">{trips.length} planned{sheetHasWork ? ` · ${readyRows.length} on the sheet` : ''}</span>}
+            {sheetShown ? <>
+              <span className="text-xs text-status-neutral">New rows:</span>
+              <Segmented size="xs" options={[['pickup', TRIP_LABEL.pickup], ['knockoff', TRIP_LABEL.knockoff]] as const} value={defaultType} onChange={chooseDefault} />
+              <Button variant="secondary" onClick={() => setPlacesOpen(true)}><MapPin size={14} /> Places</Button>
+              <span className="ml-auto text-xs text-status-neutral">{readyRows.length} ready</span>
+            </> : <Button className="ml-auto" onClick={() => setSheetOpen(true)}><Plus size={15} /> Add trips</Button>}
           </div>
 
+          {sheetShown && <>
           {error && <div className="mb-3 rounded-lg border border-status-critical/30 bg-status-critical/5 px-3 py-2 text-sm text-status-critical">{error}</div>}
 
           <div className="overflow-x-auto rounded-lg border border-black/10">
@@ -321,61 +371,65 @@ export default function DailyPlan() {
             <button onClick={addRow} className="inline-flex items-center gap-1 rounded-lg border border-dashed border-navy/25 px-3 py-1.5 text-xs font-medium text-brand hover:border-brand"><Plus size={14} /> Add row</button>
             <Button className="ml-auto" onClick={saveAll} disabled={readyRows.length === 0}><Check size={15} /> Save {readyRows.length} trip{readyRows.length === 1 ? '' : 's'}</Button>
           </div>
-          <p className="mt-2 text-[11px] text-status-neutral">Tip: choose <b>Pickup</b> or <b>Knock-off</b> for new rows, fill the bus + where it's coming from / going to, then save the whole sheet at once.</p>
+          </>}
         </div>
       )}
 
-      {/* The day's plan — table on desktop, cards on mobile */}
+      {/* The day's plan */}
       {trips.length === 0 ? (
         <div className="card flex flex-col items-center gap-2 py-12 text-center text-sm text-status-neutral">
-          <Bus size={26} className="text-status-neutral/60" /> No trips planned for {prettyDate(date)}.{canPlan && ' Build the plan above.'}
+          <Bus size={26} className="text-status-neutral/60" /> No trips planned for {prettyDate(date)}.{canPlan && ' Load the Master Plan or add trips above.'}
         </div>
       ) : (
         <>
+          {attentionCount > 0 && show !== 'attention' && (
+            <AttentionStrip count={attentionCount} hint={issueSummary}
+              action={<button onClick={() => setShow('attention')} className="text-xs font-semibold text-brand hover:underline">Show them</button>} />
+          )}
+
           {/* Find a trip */}
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative min-w-[220px] flex-1">
-              <Search size={15} className="pointer-events-none absolute left-3 top-2.5 text-status-neutral" />
-              <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search trips — bus, reg, place, driver, time…"
-                className="w-full rounded-lg border border-black/15 bg-white py-2 pl-9 pr-8 text-sm text-navy outline-none focus:border-brand" />
-              {q && <button onClick={() => setQ('')} className="absolute right-2 top-2 rounded p-0.5 text-status-neutral hover:text-navy" aria-label="Clear search"><X size={14} /></button>}
-            </div>
-            <select value={fTime} onChange={(e) => setFTime(e.target.value)} className={filterCls} aria-label="Filter by time">
-              <option value="">All times</option>
-              {timeOpts.map((v) => <option key={v} value={v}>{v}</option>)}
-              {hasNoTime && <option value={NONE}>No time set</option>}
-            </select>
-            <select value={fType} onChange={(e) => setFType(e.target.value as '' | TripType)} className={filterCls} aria-label="Filter by type">
-              <option value="">All types</option>
-              {(['pickup', 'knockoff'] as TripType[]).map((v) => <option key={v} value={v}>{TRIP_LABEL[v]}</option>)}
-            </select>
-            <select value={fBus} onChange={(e) => setFBus(e.target.value)} className={filterCls} aria-label="Filter by bus">
-              <option value="">All buses</option>
-              {busOpts.map((v) => <option key={v} value={v}>{v}</option>)}
-            </select>
-            <select value={fRoute} onChange={(e) => setFRoute(e.target.value)} className={clsx(filterCls, 'max-w-[240px]')} aria-label="Filter by route">
-              <option value="">All routes</option>
-              {routeOpts.map((v) => <option key={v} value={v}>{v}</option>)}
-            </select>
-            <select value={fDriver} onChange={(e) => setFDriver(e.target.value)} className={clsx(filterCls, 'max-w-[200px]')} aria-label="Filter by driver">
-              <option value="">All drivers</option>
-              {driverOpts.map((v) => <option key={v} value={v}>{v}</option>)}
-              {hasNoDriver && <option value={NONE}>No driver assigned</option>}
-            </select>
-            {filtering && (
-              <button onClick={clearFilters} className="inline-flex items-center gap-1 rounded-full border border-black/15 bg-white px-2.5 py-1 text-xs font-medium text-navy hover:bg-canvas">
-                <X size={12} /> Clear · {shown.length} of {trips.length}
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <SearchBox value={q} onChange={setQ} placeholder="Search bus, reg, place, driver, time…" className="sm:max-w-xs" />
+              <Segmented options={[['', 'All types'], ['pickup', 'Pickups'], ['knockoff', 'Knock-offs']] as const} value={fType} onChange={setFType} />
+              <button onClick={() => setMoreFilters((m) => !m)} className={clsx('rounded-lg border px-3 py-2 text-xs font-semibold md:hidden', moreFilters || fTime || fBus || fRoute || fDriver ? 'border-navy bg-navy text-white' : 'border-black/15 bg-white text-navy')}>
+                Filters{[fTime, fBus, fRoute, fDriver].filter(Boolean).length ? ` · ${[fTime, fBus, fRoute, fDriver].filter(Boolean).length}` : ''}
               </button>
-            )}
+              <div className={clsx(moreFilters ? 'grid w-full grid-cols-2 gap-2 md:contents' : 'hidden md:contents')}>
+              <select value={fTime} onChange={(e) => setFTime(e.target.value)} className={filterCls} aria-label="Filter by time">
+                <option value="">All times</option>
+                {timeOpts.map((v) => <option key={v} value={v}>{v}</option>)}
+                {hasNoTime && <option value={NONE}>No time set</option>}
+              </select>
+              <select value={fBus} onChange={(e) => setFBus(e.target.value)} className={filterCls} aria-label="Filter by bus">
+                <option value="">All buses</option>
+                {busOpts.map((v) => <option key={v} value={v}>{v}</option>)}
+              </select>
+              <select value={fRoute} onChange={(e) => setFRoute(e.target.value)} className={clsx(filterCls, 'max-w-[220px]')} aria-label="Filter by route">
+                <option value="">All routes</option>
+                {routeOpts.map((v) => <option key={v} value={v}>{v}</option>)}
+              </select>
+              <select value={fDriver} onChange={(e) => setFDriver(e.target.value)} className={clsx(filterCls, 'max-w-[190px]')} aria-label="Filter by driver">
+                <option value="">All drivers</option>
+                {driverOpts.map((v) => <option key={v} value={v}>{v}</option>)}
+                {hasNoDriver && <option value={NONE}>No driver assigned</option>}
+              </select>
+              </div>
+            </div>
+            <FilterChips<Show> value={show} onChange={setShow} chips={[
+              { key: 'all', label: 'All', count: base.length },
+              { key: 'attention', label: 'Needs attention', count: base.filter((t) => issues.has(t.id)).length, attention: true },
+              { key: 'changed', label: 'Changed from Master', count: base.filter(isChanged).length },
+            ]} clear={anyFilter ? { label: `Clear · ${shown.length} of ${trips.length}`, onClick: clearAll } : null} />
           </div>
 
           {shown.length === 0 ? (
             <div className="card flex flex-col items-center gap-2 py-10 text-center text-sm text-status-neutral">
-              <Search size={22} className="text-status-neutral/60" /> No trips match these filters.
-              <button onClick={clearFilters} className="text-xs font-medium text-brand hover:underline">Clear filters</button>
+              <Search size={22} className="text-status-neutral/60" /> No trips match.
+              <button onClick={clearAll} className="text-xs font-medium text-brand hover:underline">Clear filters</button>
             </div>
           ) : (<>
-          {/* Desktop table */}
+          {/* Desktop table, grouped by time of day */}
           <div className="card hidden overflow-hidden md:block">
             <div className="overflow-x-auto">
               <table className="w-full text-left text-sm">
@@ -387,54 +441,56 @@ export default function DailyPlan() {
                   </tr>
                 </thead>
                 <tbody>
-                  {shown.map((t, i) => (
-                    <tr key={t.id} className={clsx(i % 2 && 'bg-canvas/40', editing?.id === t.id && 'ring-2 ring-inset ring-brand')}>
-                      <td className="px-4 py-2.5 font-display font-bold text-navy">{t.departure_time || '—'}</td>
-                      <td className="px-4 py-2.5"><TypePill type={t.trip_type} /></td>
-                      <td className="px-4 py-2.5 text-navy">{t.fleet_no}{t.reg_no && <span className="text-status-neutral"> · {t.reg_no}</span>}</td>
-                      <td className="px-4 py-2.5">
-                        <span className="inline-flex items-center gap-1.5">
-                          <span className={clsx('font-medium', t.from_location === GATE ? 'text-brand' : 'text-navy')}>{t.from_location}</span>
-                          <ArrowRight size={13} className="text-status-neutral" />
-                          <span className={clsx('font-medium', t.to_location === GATE ? 'text-brand' : 'text-navy')}>{t.to_location}</span>
-                        </span>
-                        {t.notes && <div className="mt-0.5 flex items-start gap-1 text-[11px] text-[#8a6d10]"><Repeat size={11} className="mt-0.5 shrink-0" /> {t.notes}</div>}
-                      </td>
-                      <td className="px-4 py-2.5 text-status-neutral">{t.driver_name || '—'}</td>
-                      {canPlan && (
-                        <td className="px-4 py-2.5"><div className="flex justify-end gap-1">
-                          <button onClick={() => setEditing(t)} className="rounded-md p-1.5 text-status-neutral hover:bg-canvas hover:text-navy" title="Edit"><Pencil size={14} /></button>
-                          <button onClick={() => confirm('Remove this trip?') && dailyPlanStore.remove(t.id)} className="rounded-md p-1.5 text-status-neutral hover:bg-status-critical/10 hover:text-status-critical"><Trash2 size={14} /></button>
-                        </div></td>
-                      )}
-                    </tr>
-                  ))}
+                  {groups.map((g) => [
+                    <PeriodRow key={g.key} period={g.key} count={g.items.length} colSpan={canPlan ? 6 : 5} />,
+                    ...g.items.map((t) => (
+                      <tr key={t.id} className={clsx('border-t border-black/5', issues.has(t.id) && 'bg-status-warning/[0.06]', editing?.id === t.id && 'ring-2 ring-inset ring-brand')}>
+                        <td className={clsx('px-4 py-2.5 font-display font-bold text-navy', issues.has(t.id) && 'border-l-2 border-status-warning')}>{t.departure_time || '—'}</td>
+                        <td className="px-4 py-2.5"><TypePill type={t.trip_type} /></td>
+                        <td className="px-4 py-2.5 text-navy">{t.fleet_no}{t.reg_no && <span className="text-status-neutral"> · {t.reg_no}</span>}</td>
+                        <td className="px-4 py-2.5">
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className={clsx('font-medium', t.from_location === GATE ? 'text-brand' : 'text-navy')}>{t.from_location}</span>
+                            <ArrowRight size={13} className="text-status-neutral" />
+                            <span className={clsx('font-medium', t.to_location === GATE ? 'text-brand' : 'text-navy')}>{t.to_location}</span>
+                          </span>
+                          {t.notes && <div className="mt-0.5 flex items-start gap-1 text-[11px] text-[#8a6d10]"><Repeat size={11} className="mt-0.5 shrink-0" /> {t.notes}</div>}
+                          {issues.has(t.id) && <div className="mt-1 flex flex-wrap gap-1">{issueTags(t)}</div>}
+                        </td>
+                        <td className="px-4 py-2.5 text-status-neutral">{t.driver_name || '—'}</td>
+                        {canPlan && <td className="px-4 py-2.5">{actions(t)}</td>}
+                      </tr>
+                    )),
+                  ])}
                 </tbody>
               </table>
             </div>
           </div>
 
-          {/* Mobile cards */}
-          <div className="space-y-2 md:hidden">
-            {shown.map((t) => (
-              <div key={t.id} className="card flex flex-wrap items-center gap-x-3 gap-y-1.5 p-3.5">
-                <span className="flex w-14 shrink-0 items-center gap-1 font-display text-base font-bold text-navy"><Clock size={13} className="text-brand" /> {t.departure_time || '—'}</span>
-                <TypePill type={t.trip_type} />
-                <div className="min-w-[140px] flex-1">
-                  <div className="flex items-center gap-1.5 text-sm">
-                    <span className={clsx('font-semibold', t.from_location === GATE ? 'text-brand' : 'text-navy')}>{t.from_location}</span>
-                    <ArrowRight size={13} className="shrink-0 text-status-neutral" />
-                    <span className={clsx('font-semibold', t.to_location === GATE ? 'text-brand' : 'text-navy')}>{t.to_location}</span>
-                  </div>
-                  <div className="mt-0.5 text-xs text-status-neutral"><Bus size={11} className="mr-1 inline" />{t.fleet_no}{t.driver_name ? ` · ${t.driver_name}` : ''}</div>
-                  {t.notes && <div className="mt-0.5 text-[11px] text-[#8a6d10]"><Repeat size={10} className="mr-1 inline" />{t.notes}</div>}
+          {/* Mobile cards, grouped by time of day */}
+          <div className="space-y-4 md:hidden">
+            {groups.map((g) => (
+              <div key={g.key}>
+                <PeriodHeading period={g.key} count={g.items.length} />
+                <div className="space-y-2">
+                  {g.items.map((t) => (
+                    <div key={t.id} className={clsx('card p-3.5', issues.has(t.id) && 'border-l-4 border-l-status-warning')}>
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <span className="inline-flex items-center gap-1 font-display text-base font-bold text-navy"><Clock size={13} className="text-brand" /> {t.departure_time || '—'}</span>
+                        <TypePill type={t.trip_type} />
+                        <span className="ml-auto">{actions(t, true)}</span>
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-sm">
+                        <span className={clsx('font-semibold', t.from_location === GATE ? 'text-brand' : 'text-navy')}>{t.from_location}</span>
+                        <ArrowRight size={13} className="shrink-0 text-status-neutral" />
+                        <span className={clsx('font-semibold', t.to_location === GATE ? 'text-brand' : 'text-navy')}>{t.to_location}</span>
+                      </div>
+                      <div className="mt-0.5 text-xs text-status-neutral"><Bus size={11} className="mr-1 inline" />{t.fleet_no}{t.driver_name ? ` · ${t.driver_name}` : ''}</div>
+                      {t.notes && <div className="mt-0.5 text-[11px] text-[#8a6d10]"><Repeat size={10} className="mr-1 inline" />{t.notes}</div>}
+                      {issues.has(t.id) && <div className="mt-1.5 flex flex-wrap gap-1">{issueTags(t)}</div>}
+                    </div>
+                  ))}
                 </div>
-                {canPlan && (
-                  <div className="ml-auto flex gap-1">
-                    <button onClick={() => setEditing(t)} className="rounded-md p-2 text-status-neutral hover:bg-canvas hover:text-navy"><Pencil size={15} /></button>
-                    <button onClick={() => confirm('Remove this trip?') && dailyPlanStore.remove(t.id)} className="rounded-md p-2 text-status-neutral hover:bg-status-critical/10 hover:text-status-critical"><Trash2 size={15} /></button>
-                  </div>
-                )}
               </div>
             ))}
           </div>

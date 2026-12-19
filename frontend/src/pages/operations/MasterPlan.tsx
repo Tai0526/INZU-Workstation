@@ -7,6 +7,7 @@ import { BRANCHES } from '@/lib/roles'
 import { canEdit } from '@/lib/permissions'
 import Modal from '@/components/ui/Modal'
 import Button from '@/components/ui/Button'
+import { AttentionStrip, FilterChips, IssueTag, PeriodRow, SearchBox, Segmented, StatTile, periodOf } from '@/components/ops/kit'
 import { useVehicles } from '@/lib/fleet/store'
 import { useDrivers } from '@/lib/drivers/store'
 import { useDailyPlan } from '@/lib/operations/store'
@@ -41,7 +42,7 @@ export default function MasterPlan() {
   const locationOptions = useLocations(branch)
   useMasterPlan() // re-render when the saved plan changes (another user, another tab)
   const saved = masterPlanStore.forBranch(branch)
-  const savedRows: Row[] = useMemo(() => saved.map((t) => ({ ...t, k: t.id })), [JSON.stringify(saved)]) // eslint-disable-line react-hooks/exhaustive-deps
+  const savedRows: Row[] = useMemo(() => saved.map((t) => ({ ...t, k: t.id })).sort((a, b) => (a.departure_time || '99').localeCompare(b.departure_time || '99')), [JSON.stringify(saved)]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Edit a draft and save once — the master plan is shared, so changes land together.
   const [rows, setRows] = useState<Row[] | null>(null) // null = not editing, show saved
@@ -53,6 +54,9 @@ export default function MasterPlan() {
   const [copyOpen, setCopyOpen] = useState(false)
   const [day, setDay] = useState<number | null>(null)
   const [q, setQ] = useState('')
+  const [typeF, setTypeF] = useState<'' | TripType>('')
+  type Show = 'all' | 'attention'
+  const [show, setShow] = useState<Show>('all')
 
   function edit(fn: (rs: Row[]) => Row[]) { setRows((rs) => fn(rs ?? savedRows)); setError('') }
   const setRow = (k: string, patch: Partial<Row>) => edit((rs) => rs.map((r) => (r.k === k ? { ...r, ...patch } : r)))
@@ -73,15 +77,46 @@ export default function MasterPlan() {
   function discard() { setRows(null); setError('') }
 
   const perDay = (d: number) => draft.filter((r) => !isBlank(r) && r.days.includes(d)).length
+  // Problems: a row missing something, or the same bus booked twice at one time on a shared day.
+  const issues = useMemo(() => {
+    const m = new Map<string, string[]>()
+    const add = (k: string, msg: string) => { const l = m.get(k) ?? []; if (!l.includes(msg)) m.set(k, [...l, msg]) }
+    const real = draft.filter((r) => !isBlank(r))
+    for (const r of real) if (!isReady(r)) add(r.k, !r.days.length ? 'No days' : !r.fleet_no ? 'No bus' : 'Missing a place')
+    for (let i = 0; i < real.length; i++) for (let j = i + 1; j < real.length; j++) {
+      const a = real[i], b = real[j]
+      if (a.fleet_no && a.fleet_no === b.fleet_no && a.departure_time && a.departure_time === b.departure_time && a.days.some((d) => b.days.includes(d))) {
+        add(a.k, `Bus twice at ${a.departure_time}`); add(b.k, `Bus twice at ${b.departure_time}`)
+      }
+    }
+    return m
+  }, [draft])
   const visible = draft.filter((r) => {
     if (isBlank(r)) return true // keep new rows on screen while typing
     if (day !== null && !r.days.includes(day)) return false
+    if (typeF && r.trip_type !== typeF) return false
+    if (show === 'attention' && !issues.has(r.k)) return false
     const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean)
     if (!words.length) return true
     const hay = [r.departure_time, TRIP_LABEL[r.trip_type], r.fleet_no, r.reg_no, r.from_location, r.to_location, r.driver_name].join(' ').toLowerCase()
     return words.every((w) => hay.includes(w))
   })
-  const total = draft.filter((r) => !isBlank(r)).length
+  const real = draft.filter((r) => !isBlank(r))
+  const total = real.length
+  const attentionCount = real.filter((r) => issues.has(r.k)).length
+  const filtering = day !== null || !!typeF || !!q.trim() || show !== 'all'
+  const clearAll = () => { setDay(null); setTypeF(''); setQ(''); setShow('all') }
+  // Time-of-day divider rows, drawn where the period changes (rows aren't re-sorted while typing).
+  const withDividers = (list: Row[], colSpan: number, render: (r: Row) => JSX.Element) => {
+    const out: JSX.Element[] = []
+    let last = ''
+    for (const r of list) {
+      const p = isBlank(r) ? '' : periodOf(r.departure_time)
+      if (p && p !== last) { out.push(<PeriodRow key={`p-${r.k}`} period={p} count={list.filter((x) => !isBlank(x) && periodOf(x.departure_time) === p).length} colSpan={colSpan} />); last = p }
+      out.push(render(r))
+    }
+    return out
+  }
 
   const optsWith = (opts: string[], val: string) => (val && !opts.includes(val) ? [val, ...opts] : opts)
   const fleetNos = vehicles.map((v) => v.fleet_no)
@@ -95,6 +130,19 @@ export default function MasterPlan() {
         loads them in one click, so each day only needs its small changes.
       </p>
 
+      {/* Summary — tiles filter the list */}
+      <div className="grid grid-cols-3 gap-2 sm:grid-cols-5">
+        <StatTile label="Standing trips" value={total} onClick={clearAll} />
+        <StatTile label="Pickups" value={real.filter((r) => r.trip_type === 'pickup').length} onClick={() => setTypeF(typeF === 'pickup' ? '' : 'pickup')} active={typeF === 'pickup'} />
+        <StatTile label="Knock-offs" value={real.filter((r) => r.trip_type === 'knockoff').length} onClick={() => setTypeF(typeF === 'knockoff' ? '' : 'knockoff')} active={typeF === 'knockoff'} />
+        <StatTile label="Buses used" value={new Set(real.map((r) => r.fleet_no).filter(Boolean)).size} />
+        <StatTile label="Needs attention" value={attentionCount} tone={attentionCount ? 'warning' : 'neutral'} onClick={() => setShow(show === 'attention' ? 'all' : 'attention')} active={show === 'attention'} />
+      </div>
+      {attentionCount > 0 && show !== 'attention' && (
+        <AttentionStrip count={attentionCount} hint="rows missing a bus, place or days, or a bus booked twice at the same time"
+          action={<button onClick={() => setShow('attention')} className="text-xs font-semibold text-brand hover:underline">Show them</button>} />
+      )}
+
       {/* Day view + search */}
       <div className="flex flex-wrap items-center gap-2">
         <div className="inline-flex overflow-hidden rounded-lg border border-black/15">
@@ -106,14 +154,14 @@ export default function MasterPlan() {
             </button>
           ))}
         </div>
-        <div className="relative min-w-[200px] flex-1">
-          <Search size={15} className="pointer-events-none absolute left-3 top-2.5 text-status-neutral" />
-          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search bus, place, driver, time…"
-            className="w-full rounded-lg border border-black/15 bg-white py-2 pl-9 pr-8 text-sm text-navy outline-none focus:border-brand" />
-          {q && <button onClick={() => setQ('')} className="absolute right-2 top-2 rounded p-0.5 text-status-neutral hover:text-navy" aria-label="Clear search"><X size={14} /></button>}
-        </div>
+        <SearchBox value={q} onChange={setQ} placeholder="Search bus, place, driver, time…" />
+        <Segmented options={[['', 'All types'], ['pickup', 'Pickups'], ['knockoff', 'Knock-offs']] as const} value={typeF} onChange={setTypeF} />
         {canPlan && <Button variant="secondary" onClick={() => setCopyOpen(true)}><Copy size={14} /> Copy from a day</Button>}
       </div>
+      <FilterChips<Show> value={show} onChange={setShow} chips={[
+        { key: 'all', label: 'All', count: total },
+        { key: 'attention', label: 'Needs attention', count: attentionCount, attention: true },
+      ]} clear={filtering ? { label: `Clear · ${visible.filter((r) => !isBlank(r)).length} of ${total}`, onClick: clearAll } : null} />
 
       {error && <div className="rounded-lg border border-status-critical/30 bg-status-critical/5 px-3 py-2 text-sm text-status-critical">{error}</div>}
 
@@ -139,8 +187,8 @@ export default function MasterPlan() {
                     {total === 0 ? 'No trips yet — add rows below, or copy a day you have already planned.' : 'No trips match.'}
                   </td></tr>
                 )}
-                {visible.map((r) => (
-                  <tr key={r.k} className={clsx('border-t border-black/5', !isBlank(r) && !isReady(r) && 'bg-status-warning/5')}>
+                {withDividers(visible, 9, (r) => (
+                  <tr key={r.k} className={clsx('border-t border-black/5', issues.has(r.k) && 'bg-status-warning/[0.07]')}>
                     <td className="w-28 px-1.5 py-1"><input type="time" className={cellCls} value={r.departure_time} onChange={(e) => setRow(r.k, { departure_time: e.target.value })} /></td>
                     <td className="w-28 px-1.5 py-1"><select className={cellCls} value={r.trip_type} onChange={(e) => setType(r.k, e.target.value as TripType)}><option value="pickup">Pickup</option><option value="knockoff">Knock-off</option></select></td>
                     <td className="w-28 px-1.5 py-1"><select className={cellCls} value={r.fleet_no} onChange={(e) => onFleet(r.k, e.target.value)}><option value="">Bus…</option>{optsWith(fleetNos, r.fleet_no).map((n) => <option key={n} value={n}>{n}</option>)}</select></td>
@@ -158,7 +206,12 @@ export default function MasterPlan() {
                         ))}
                       </div>
                     </td>
-                    <td className="px-1.5 py-1"><button onClick={() => removeRow(r.k)} className="rounded p-1 text-status-neutral hover:bg-status-critical/10 hover:text-status-critical" title="Remove"><Trash2 size={14} /></button></td>
+                    <td className="px-1.5 py-1">
+                      <div className="flex items-center justify-end gap-1">
+                        {issues.get(r.k)?.map((x) => <IssueTag key={x}>{x}</IssueTag>)}
+                        <button onClick={() => removeRow(r.k)} className="rounded p-1 text-status-neutral hover:bg-status-critical/10 hover:text-status-critical" title="Remove"><Trash2 size={14} /></button>
+                      </div>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -184,8 +237,8 @@ export default function MasterPlan() {
               <th className="px-4 py-2.5 font-medium">Route</th><th className="px-4 py-2.5 font-medium">Usual driver</th><th className="px-4 py-2.5 font-medium">Runs on</th>
             </tr></thead>
             <tbody>
-              {visible.map((r, i) => (
-                <tr key={r.k} className={clsx(i % 2 && 'bg-canvas/40')}>
+              {withDividers(visible, 6, (r) => (
+                <tr key={r.k} className="border-t border-black/5">
                   <td className="px-4 py-2.5 font-display font-bold text-navy">{r.departure_time || '—'}</td>
                   <td className="px-4 py-2.5">{TRIP_LABEL[r.trip_type]}</td>
                   <td className="px-4 py-2.5 text-navy">{r.fleet_no}{r.reg_no && <span className="text-status-neutral"> · {r.reg_no}</span>}</td>

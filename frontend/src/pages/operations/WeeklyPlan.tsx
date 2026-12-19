@@ -7,6 +7,7 @@ import { ROLES, BRANCHES } from '@/lib/roles'
 import { canEdit } from '@/lib/permissions'
 import { SECTIONS } from '@/lib/org/sections'
 import Button from '@/components/ui/Button'
+import { AttentionStrip, ExportMenu, FilterChips, ProgressBar, SearchBox, StatTile } from '@/components/ops/kit'
 import Modal from '@/components/ui/Modal'
 import { putFile } from '@/lib/storage/fileStore'
 import { documentsStore } from '@/lib/documents/store'
@@ -329,6 +330,28 @@ export default function WeeklyPlan() {
   }
 
   const vehicleCount = slots.filter((s) => !s.workshop).length
+  // Summary + vehicle filter (same idea as Bus Allocation: tiles and chips filter the board).
+  type VShow = 'all' | 'unassigned' | 'assigned' | 'overtime' | 'workshop'
+  const [vShow, setVShow] = useState<VShow>('all')
+  const [vq, setVq] = useState('')
+  const realSlots = slots.filter((x) => !x.workshop)
+  const availableSlots = realSlots.filter((x) => x.available)
+  const isAssigned = (x: Slot) => (assignedThis.get(x.fleet) ?? []).length > 0
+  const hasOT = (x: Slot) => (assignedThis.get(x.fleet) ?? []).some((a) => a.overtime)
+  const VPRED: Record<VShow, (x: Slot) => boolean> = {
+    all: () => true,
+    unassigned: (x) => !x.workshop && x.available && !isAssigned(x),
+    assigned: (x) => isAssigned(x),
+    overtime: (x) => hasOT(x),
+    workshop: (x) => !x.workshop && !x.available,
+  }
+  const vql = vq.trim().toLowerCase()
+  const vBase = slots.filter((x) => !vql || [x.fleet, x.reg, x.sub, x.sectionChip, ...(assignedThis.get(x.fleet) ?? []).map((a) => a.driver_name)].join(' ').toLowerCase().includes(vql))
+  const shownSlots = vBase.filter(VPRED[vShow])
+  const unassignedCount = availableSlots.filter((x) => !isAssigned(x)).length
+  const assignedCount = availableSlots.filter(isAssigned).length
+  const otCount = weekAssigns.filter((a) => a.overtime).length
+  const workshopCount = realSlots.filter((x) => !x.available).length
 
   return (
     <div className="page space-y-4">
@@ -340,9 +363,9 @@ export default function WeeklyPlan() {
       <div className="card flex flex-wrap items-center gap-3 p-3">
         {!custom ? (
           <>
-            <div className="flex items-center gap-1">
-              <button onClick={() => shiftPeriod(-1)} className="rounded-lg border border-black/15 p-1.5 text-navy hover:bg-canvas"><ChevronLeft size={16} /></button>
-              <button onClick={() => shiftPeriod(1)} className="rounded-lg border border-black/15 p-1.5 text-navy hover:bg-canvas"><ChevronRight size={16} /></button>
+            <div className="inline-flex items-stretch overflow-hidden rounded-lg border border-black/15 bg-white">
+              <button onClick={() => shiftPeriod(-1)} className="px-2 py-1.5 text-navy hover:bg-canvas" title="Previous week"><ChevronLeft size={16} /></button>
+              <button onClick={() => shiftPeriod(1)} className="border-l border-black/10 px-2 py-1.5 text-navy hover:bg-canvas" title="Next week"><ChevronRight size={16} /></button>
             </div>
             <div>
               <div className="font-display text-sm font-bold text-navy">{fmtDay(period.start)} → {fmtDay(addDaysISO(period.start, 7))}</div>
@@ -362,13 +385,35 @@ export default function WeeklyPlan() {
             <button onClick={goThisWeek} className="rounded-lg border border-black/15 px-3 py-1.5 text-xs font-medium text-navy hover:bg-canvas">Back to weekly</button>
           </>
         )}
-        <div className="ml-auto flex flex-wrap gap-2">
-          <Button variant="secondary" onClick={exportPdf} disabled={weekAssigns.length === 0}><FileText size={15} /> PDF</Button>
-          <Button variant="secondary" onClick={exportExcel} disabled={weekAssigns.length === 0}><Download size={15} /> Excel</Button>
-          {canPlan && <Button variant="secondary" onClick={saveToDocs} disabled={weekAssigns.length === 0}><Save size={15} /> Save to docs</Button>}
+        <div className="flex flex-wrap gap-2 sm:ml-auto">
           {canPlan && <Button variant="secondary" onClick={clearWeek} disabled={weekAssigns.length === 0}><Trash2 size={15} /> Clear all</Button>}
+          <ExportMenu disabled={weekAssigns.length === 0} items={[
+            { label: 'PDF', icon: <FileText size={14} />, onClick: exportPdf },
+            { label: 'Excel', icon: <Download size={14} />, onClick: exportExcel },
+            ...(canPlan ? [{ label: 'Save to Documents', icon: <Save size={14} />, onClick: saveToDocs }] : []),
+          ]} />
         </div>
       </div>
+
+      {/* Summary — tiles filter the vehicles */}
+      <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
+        <StatTile label="Vehicles available" value={availableSlots.length} onClick={() => setVShow('all')} />
+        <StatTile label="With a driver" value={assignedCount} tone={assignedCount ? 'good' : 'neutral'} onClick={() => setVShow(vShow === 'assigned' ? 'all' : 'assigned')} active={vShow === 'assigned'} />
+        <StatTile label="No driver yet" value={unassignedCount} tone={unassignedCount ? 'warning' : 'neutral'} onClick={() => setVShow(vShow === 'unassigned' ? 'all' : 'unassigned')} active={vShow === 'unassigned'} />
+        <StatTile label="Overtime covers" value={otCount} tone={otCount ? 'warning' : 'neutral'} onClick={() => setVShow(vShow === 'overtime' ? 'all' : 'overtime')} active={vShow === 'overtime'} />
+        <StatTile label="In workshop" value={workshopCount} onClick={() => setVShow(vShow === 'workshop' ? 'all' : 'workshop')} active={vShow === 'workshop'} />
+        <StatTile label="Drivers on leave" value={onLeaveCount} />
+      </div>
+      {availableSlots.length > 0 && (
+        <ProgressBar total={availableSlots.length}
+          caption={<span><b className="text-navy">{assignedCount} of {availableSlots.length}</b> available vehicles have a driver</span>}
+          segments={[{ n: assignedCount, cls: 'bg-status-good', label: 'assigned' }, { n: unassignedCount, cls: 'bg-status-warning', label: 'need a driver' }]} />
+      )}
+      {canPlan && unassignedCount > 0 && vShow !== 'unassigned' && (
+        <AttentionStrip count={unassignedCount}
+          hint={`vehicle${unassignedCount === 1 ? '' : 's'} with no driver this week${fOn.length ? ` · ${fOn.length} on-shift driver${fOn.length === 1 ? '' : 's'} still free` : ''}`}
+          action={<button onClick={() => setVShow('unassigned')} className="text-xs font-semibold text-brand hover:underline">Show them</button>} />
+      )}
 
       {/* Section filter (people) + vehicle source (owned / operated) */}
       <div className="flex flex-wrap items-center gap-2">
@@ -407,13 +452,23 @@ export default function WeeklyPlan() {
 
         {/* Vehicles */}
         <div className="card flex min-h-0 flex-col">
-          <div className="flex items-center gap-2 border-b border-black/5 px-4 py-2.5">
-            <Bus size={14} className="text-brand" />
-            <h3 className="font-display text-sm font-bold text-navy">Vehicles</h3>
-            <span className="text-[11px] text-status-neutral">{vehicleCount}</span>
+          <div className="space-y-2 border-b border-black/5 px-4 py-2.5">
+            <div className="flex items-center gap-2">
+              <Bus size={14} className="text-brand" />
+              <h3 className="font-display text-sm font-bold text-navy">Vehicles</h3>
+              <span className="text-[11px] text-status-neutral">{shownSlots.filter((x) => !x.workshop).length} of {vehicleCount}</span>
+              <SearchBox value={vq} onChange={setVq} placeholder="Bus, reg or driver…" className="ml-auto max-w-[220px] min-w-[140px]" />
+            </div>
+            <FilterChips<VShow> value={vShow} onChange={setVShow} chips={[
+              { key: 'all', label: 'All', count: vBase.filter((x) => !x.workshop).length },
+              { key: 'unassigned', label: 'No driver', count: vBase.filter(VPRED.unassigned).length, attention: true },
+              { key: 'assigned', label: 'Assigned', count: vBase.filter(VPRED.assigned).length },
+              { key: 'overtime', label: 'Overtime', count: vBase.filter(VPRED.overtime).length },
+              { key: 'workshop', label: 'In workshop', count: vBase.filter(VPRED.workshop).length },
+            ]} clear={vShow !== 'all' || vq ? { label: 'Clear', onClick: () => { setVShow('all'); setVq('') } } : null} />
           </div>
           <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3">
-            {slots.map((slot) => {
+            {shownSlots.map((slot) => {
               const assigned = assignedThis.get(slot.fleet) ?? []
               const last = lastByFleet.get(slot.fleet) ?? []
               const isTarget = slot.available && !!selected
@@ -489,7 +544,8 @@ export default function WeeklyPlan() {
                 </div>
               )
             })}
-            {vehicleCount === 0 && <Empty>No vehicles for this section.</Empty>}
+            {vehicleCount === 0 ? <Empty>No vehicles for this section.</Empty>
+              : shownSlots.length === 0 && <Empty>No vehicles match.</Empty>}
           </div>
         </div>
 

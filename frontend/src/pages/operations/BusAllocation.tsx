@@ -15,6 +15,7 @@ import { useDrivers } from '@/lib/drivers/store'
 import { useAllocations, allocationsStore, useDailyPlan, useAllocPlanLinks, allocPlanLinks } from '@/lib/operations/store'
 import { useTripChecks, dismissCheck, siteHM, type TripCheck } from '@/lib/geotab/store'
 import StatusPill from '@/components/geotab/StatusPill'
+import { ExportMenu, PERIODS, localToday, periodOf, shiftDate, toMin } from '@/components/ops/kit'
 import { type Allocation, type AllocationInput, type DailyPlanTrip, type TripType, TRIP_LABEL, DEFAULT_TO_LOCATION } from '@/lib/operations/types'
 import { useLocations } from '@/lib/operations/locations'
 import { downloadAllocTemplate, parseAllocations, exportAllocations, type AllocImportResult } from '@/lib/operations/excel'
@@ -25,20 +26,8 @@ import { useRecipients, recipientsStore, isValidEmail } from '@/lib/reports/reci
 const inputCls = 'w-full rounded-lg border border-black/15 bg-white px-3 py-2 text-sm text-navy outline-none focus:border-brand'
 // Build <select> options, keeping a current value that's no longer in the list visible.
 const withCurrent = (val: string, opts: string[]) => (val && !opts.includes(val) ? [val, ...opts] : opts)
-// The site's calendar day (local time, not UTC — UTC is still "yesterday" until 02:00 CAT).
-const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` }
-const shiftDate = (iso: string, days: number) => { const [y, m, d] = iso.split('-').map(Number); return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10) }
-const toMin = (hm: string) => { const [h, m] = (hm || '0:0').split(':').map(Number); return (h || 0) * 60 + (m || 0) }
+const today = localToday
 const LATE_AFTER_MIN = 30 // a planned run this long past its time, not logged and not seen running, is "late"
-
-// Time-of-day groups for the board.
-const PERIODS = [
-  { key: 'morning', label: 'Morning', hint: 'before 12:00', icon: Sunrise },
-  { key: 'afternoon', label: 'Afternoon', hint: '12:00 – 17:00', icon: Sun },
-  { key: 'evening', label: 'Evening & night', hint: 'after 17:00', icon: Moon },
-  { key: 'none', label: 'No time set', hint: '', icon: Clock },
-] as const
-const periodOf = (hm: string) => (!hm ? 'none' : toMin(hm) < 12 * 60 ? 'morning' : toMin(hm) < 17 * 60 ? 'afternoon' : 'evening')
 
 type Show = 'all' | 'attention' | 'tolog' | 'logged' | 'unplanned' | 'verified'
 const SHOW_LABEL: Record<Show, string> = { all: 'All', attention: 'Needs attention', tolog: 'To log', logged: 'Logged', unplanned: 'Unplanned', verified: 'Verified' }
@@ -50,29 +39,6 @@ type Item = ItemBase & (
   | { kind: 'run'; run: Allocation; check?: TripCheck }
   | { kind: 'geo'; check: TripCheck })
 
-/** Excel / PDF / Word / Email behind one button. */
-function ExportMenu({ items }: { items: { label: string; icon: ReactNode; onClick: () => void }[] }) {
-  const [open, setOpen] = useState(false)
-  const ref = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    if (!open) return
-    const close = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false) }
-    document.addEventListener('mousedown', close)
-    return () => document.removeEventListener('mousedown', close)
-  }, [open])
-  return (
-    <div ref={ref} className="relative">
-      <Button variant="secondary" onClick={() => setOpen((o) => !o)}><Download size={15} /> Export <ChevronDown size={14} className={open ? 'rotate-180 transition' : 'transition'} /></Button>
-      {open && (
-        <div className="absolute left-0 z-30 mt-1 w-48 sm:left-auto sm:right-0 overflow-hidden rounded-lg border border-black/10 bg-white py-1 shadow-lg">
-          {items.map((it) => (
-            <button key={it.label} onClick={() => { setOpen(false); it.onClick() }} className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-navy hover:bg-canvas">{it.icon} {it.label}</button>
-          ))}
-        </div>
-      )}
-    </div>
-  )
-}
 const nowHM = () => { const d = new Date(); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` }
 // Mine entry points — the fixed end of every run (the other end is a searchable place).
 const GATES = [DEFAULT_TO_LOCATION, 'TWE']
@@ -89,7 +55,7 @@ const splitRoute = (location: string, type: TripType): [string, string] => {
 // `plannedIds` is the set of allocation ids that are linked to a live plan trip.
 const isPlannedRun = (a: Allocation, plannedIds: Set<string>) => plannedIds.has(a.id)
 // Quick-pick reasons offered when logging a run (free text is still allowed).
-const RUN_REASONS = ['Breakdown', 'Tyre puncture', 'Delay', 'Traffic', 'No passengers', 'Late driver']
+const RUN_REASONS = ['Excess passengers', 'Breakdown', 'Tyre puncture', 'Delay', 'Traffic', 'No passengers', 'Late driver']
 // "INZ 067", "INZ67", "inz-67" → INZ67, so Workstation and Geotab bus names compare.
 const canonFleet = (s: string) => { const m = String(s || '').toUpperCase().match(/INZ\s*0*(\d+)/); return m ? `INZ${parseInt(m[1], 10)}` : String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '') }
 const isAuto = (a?: Allocation) => a?.source === 'auto' || a?.source === 'auto_corrected'
@@ -715,7 +681,7 @@ function ActualCard({ run, check, canPlan, onEdit }: { run: Allocation; check?: 
       <div className="mt-0.5 text-xs text-status-neutral">{run.location || '—'}</div>
       {detail && <GeotabDetail check={check} />}
       <div className="mt-2 space-y-1.5 border-t border-black/5 pt-2">
-        {run.notes && !isAuto(run) && <div className="text-xs text-status-neutral">Note: <span className="font-medium text-navy">{run.notes}</span></div>}
+        {run.notes && !isAuto(run) && <div className="text-xs text-status-neutral">Reason: <span className="font-medium text-navy">{run.notes}</span></div>}
         <div className="flex items-center gap-3 text-sm">
           <span className="inline-flex shrink-0 items-center gap-1 font-semibold text-navy"><Users size={14} className="text-status-neutral" /> {run.passengers ?? '—'} pax</span>
           <AutoNote run={run} />
@@ -905,7 +871,7 @@ function RunModal({ state, onClose, branch, date, vehicles, drivers, locations }
                 className={`rounded-full border px-2 py-0.5 text-[11px] ${f.notes === r ? 'border-brand bg-brand-tint text-brand' : 'border-black/15 text-status-neutral hover:border-brand'}`}>{r}</button>
             ))}
           </div>
-          <input value={f.notes} onChange={(ev) => set('notes', ev.target.value)} placeholder="e.g. extra trip, breakdown cover…" className={inputCls} />
+          <input value={f.notes} onChange={(ev) => set('notes', ev.target.value)} placeholder="e.g. excess passengers, breakdown cover…" className={inputCls} />
         </div>
       </div>
       <p className="mt-2 text-[11px] text-status-neutral">{isPickup
