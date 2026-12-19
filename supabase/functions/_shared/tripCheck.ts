@@ -51,6 +51,7 @@ export type CheckStatus =
   | 'other_bus'        // the planned bus didn't run it, but another bus did
   | 'unplanned_run'    // Geotab saw a run that matches no plan and no log
   | 'no_tracker'       // the bus sent no GPS, so nothing can be said
+  | 'no_rule'          // no Geotab rule covers this kind of trip at this time yet, so it can't be checked
   | 'pending'          // still inside the time people have to log it (detected is set if it already ran)
   | 'dismissed'        // an unplanned run someone marked "not a trip" (kept by the server job)
 export interface Check {
@@ -215,6 +216,9 @@ export interface VerifyInput {
   toleranceMinutes?: number    // how far a run may be from the planned time (default 90)
   swapToleranceMinutes?: number // tighter, for crediting a run to a different bus (default 45)
   utcOffset?: number
+  /** The rules used to find runs. When given, a trip no active rule could detect
+   *  (wrong type, or outside every rule's time window) is 'no_rule', not 'not_run'. */
+  rules?: Rule[]
 }
 
 /** Which township a trip serves: where a pickup starts, where a knock-off ends. */
@@ -230,6 +234,15 @@ export function verifyDay(input: VerifyInput): Check[] {
   const nowMin = siteDate(input.nowIso, off) > date ? Infinity : siteDate(input.nowIso, off) < date ? -Infinity : siteMinutes(input.nowIso, off)
   const runs = detected.filter((r) => siteDate(r.depart, off) === date).map((r) => ({ r, min: siteMinutes(r.depart, off), claimed: false }))
   const out: Check[] = []
+  // Could any active rule have detected this trip? (type matches, time inside a window ± tolerance)
+  const inWin = (m: number, from: string, to: string) => {
+    const a = toMin(from) - tol, b = toMin(to) + tol
+    const x = ((m % 1440) + 1440) % 1440
+    return toMin(from) <= toMin(to)
+      ? x >= a && x < b || x + 1440 >= a && x + 1440 < b || x - 1440 >= a && x - 1440 < b
+      : x >= a || x < b // wraps midnight
+  }
+  const checkable = (type: string, hm: string) => !input.rules || input.rules.some((r) => r.active && r.trip_type === type && (!hm || inWin(toMin(hm), r.window_from, r.window_to)))
 
   const nearest = (pred: (x: typeof runs[number]) => boolean, at: number, within = tol) =>
     runs.filter((x) => !x.claimed && pred(x) && Math.abs(x.min - at) <= within).sort((a, b) => Math.abs(a.min - at) - Math.abs(b.min - at))[0]
@@ -279,6 +292,9 @@ export function verifyDay(input: VerifyInput): Check[] {
     } else if (other) {
       status = 'other_bus'
       note = `${other.r.fleet} ran it instead (${seen(other)})`
+    } else if (!checkable(p.trip_type, p.departure_time)) {
+      status = 'no_rule'
+      note = `no Geotab rule covers ${p.trip_type === 'pickup' ? 'pickups' : 'knock-offs'} at ${p.departure_time || 'this time'} yet`
     } else if (log) {
       status = silent ? 'no_tracker' : 'logged_not_seen'
       note = silent ? `${p.fleet_no} sent no GPS, so the logged run can't be confirmed` : `logged, but Geotab saw no matching run within ${tol} min of ${p.departure_time}`
@@ -309,8 +325,8 @@ export function verifyDay(input: VerifyInput): Check[] {
     out.push({
       id: `${date}|logged|${l.id}`, kind: 'logged', plan_trip_id: '', allocation_id: l.id,
       fleet_no: l.fleet_no, trip_type: l.trip_type, planned_time: l.departure_time, route: l.location,
-      status: hit ? (l.auto ? 'auto_logged' : 'confirmed') : silent ? 'no_tracker' : 'logged_not_seen', detected: hit ? hit.r : null, rule_id: hit?.r.rule_id ?? '', due: true,
-      note: hit ? `left ${hit.r.from} ${siteHM(hit.r.depart, off)}, reached ${hit.r.to} ${siteHM(hit.r.arrive, off)} (unplanned run)` : silent ? `${l.fleet_no} sent no GPS` : 'logged, but Geotab saw no matching run',
+      status: hit ? (l.auto ? 'auto_logged' : 'confirmed') : !checkable(l.trip_type, l.departure_time) ? 'no_rule' : silent ? 'no_tracker' : 'logged_not_seen', detected: hit ? hit.r : null, rule_id: hit?.r.rule_id ?? '', due: true,
+      note: hit ? `left ${hit.r.from} ${siteHM(hit.r.depart, off)}, reached ${hit.r.to} ${siteHM(hit.r.arrive, off)} (unplanned run)` : !checkable(l.trip_type, l.departure_time) ? 'no Geotab rule covers this trip yet' : silent ? `${l.fleet_no} sent no GPS` : 'logged, but Geotab saw no matching run',
     })
   }
 
@@ -336,6 +352,7 @@ export const STATUS_LABEL: Record<CheckStatus, string> = {
   other_bus: 'Ran by another bus',
   unplanned_run: 'Unplanned run (not logged)',
   no_tracker: 'No GPS',
+  no_rule: 'No rule yet',
   pending: 'Waiting',
   dismissed: 'Not a trip',
 }

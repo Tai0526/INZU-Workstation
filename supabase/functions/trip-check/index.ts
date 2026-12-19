@@ -135,7 +135,7 @@ Deno.serve(async (req: Request) => {
           }))
         }
 
-        const checks = verifyDay({ date, nowIso, plan, logged, detected, reporting, utcOffset: OFFSET })
+        const checks = verifyDay({ date, nowIso, plan, logged, detected, reporting, utcOffset: OFFSET, rules })
 
         // ── Auto-log runs nobody logged within 3 hours ───────────────────
         //  • planned, its own bus ran it            → logged against the plan

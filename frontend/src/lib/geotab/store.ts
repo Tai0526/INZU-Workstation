@@ -21,7 +21,7 @@ export interface TripRule extends Audit {
   from_place: string; from_areas: string[]; to_places: string[]; to_areas: string[]
   window_from: string; window_to: string; active: boolean; notes: string
 }
-export type CheckStatus = 'confirmed' | 'auto_logged' | 'ran_not_logged' | 'logged_not_seen' | 'not_run' | 'other_bus' | 'unplanned_run' | 'no_tracker' | 'pending' | 'dismissed'
+export type CheckStatus = 'confirmed' | 'auto_logged' | 'ran_not_logged' | 'logged_not_seen' | 'not_run' | 'other_bus' | 'unplanned_run' | 'no_tracker' | 'no_rule' | 'pending' | 'dismissed'
 export interface TripCheck extends Audit {
   id: string; branch: BranchCode; date: string; kind: 'plan' | 'logged' | 'geotab'
   plan_trip_id: string; allocation_id: string; fleet_no: string; trip_type: string; planned_time: string; route: string
@@ -39,6 +39,7 @@ export const STATUS_META: Record<CheckStatus, { label: string; tone: StatusTone 
   other_bus: { label: 'Ran by another bus', tone: 'warn' },
   unplanned_run: { label: 'Unplanned, not logged', tone: 'warn' },
   no_tracker: { label: 'No GPS', tone: 'neutral' },
+  no_rule: { label: 'No rule yet', tone: 'neutral' },
   pending: { label: 'Waiting', tone: 'neutral' },
   dismissed: { label: 'Not a trip', tone: 'neutral' },
 }

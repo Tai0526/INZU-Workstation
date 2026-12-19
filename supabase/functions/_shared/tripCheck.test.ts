@@ -170,3 +170,16 @@ test('an unplanned run is due for auto-logging only 3 hours after it left', () =
   const [c] = verifyDay({ date: '2026-12-19', nowIso: '2026-12-19T12:00:00Z', plan: [], logged, detected, reporting: new Set(['INZ230']) })
   assert.equal(c.kind, 'logged'); assert.equal(c.status, 'auto_logged')
 })
+
+test('a trip no rule can detect is "no rule yet", never "not run"', () => {
+  const extra: PlanTrip[] = [
+    { id: 'Q1', fleet_no: 'INZ 120', trip_type: 'pickup', from_location: 'Kisasa', to_location: 'Main Mine Gate', departure_time: '07:00' }, // no pickup rule
+    { id: 'Q2', fleet_no: 'INZ 120', trip_type: 'knockoff', from_location: 'Main Mine Gate', to_location: 'Kisasa', departure_time: '17:00' }, // outside the window
+    { id: 'Q3', fleet_no: 'INZ 120', trip_type: 'knockoff', from_location: 'Main Mine Gate', to_location: 'Kisasa', departure_time: '09:30' }, // window + tolerance: still checked
+  ]
+  const out = Object.fromEntries(verifyDay({ date: '2026-12-21', nowIso: at('23:59'), plan: [...plan, ...extra], logged, detected, reporting, rules }).map((c) => [c.plan_trip_id || c.id, c]))
+  assert.equal(out.Q1.status, 'no_rule')
+  assert.equal(out.Q2.status, 'no_rule')
+  assert.equal(out.Q3.status, 'not_run')
+  assert.equal(out.P3.status, 'logged_not_seen') // in the window: still judged
+})
