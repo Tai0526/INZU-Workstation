@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { ShieldCheck, Plus, Pencil, Trash2, Download, ArrowRight, MapPin, X } from 'lucide-react'
+import { ShieldCheck, Plus, Pencil, Trash2, Download, ArrowRight, MapPin, X, RefreshCw } from 'lucide-react'
 import StatusPill, { statusToneCls as toneCls } from '@/components/geotab/StatusPill'
 import clsx from 'clsx'
 import { useAuth } from '@/auth/AuthContext'
@@ -11,7 +11,7 @@ import { useDailyPlan, useAllocations, useAllocPlanLinks } from '@/lib/operation
 import { useLocations } from '@/lib/operations/locations'
 import { TRIP_LABEL, type TripType } from '@/lib/operations/types'
 import {
-  STATUS_META, geoPlacesStore, tripRulesStore, useGeoAreas, useGeoPlaces, useTripChecks, useTripRules,
+  STATUS_META, runTripCheck, geoPlacesStore, tripRulesStore, useGeoAreas, useGeoPlaces, useTripChecks, useTripRules,
   type CheckStatus, type GeoPlace, type PlaceKind, type TripRule,
 } from '@/lib/geotab/store'
 
@@ -41,7 +41,7 @@ export default function TripVerification() {
           <button key={k} onClick={() => setTab(k)} className={clsx('px-4 py-2 text-sm font-semibold', tab === k ? 'bg-navy text-white' : 'bg-white text-navy hover:bg-canvas')}>{label}</button>
         ))}
       </div>
-      {tab === 'results' && <Results branch={branch} branchLabel={branchLabel} />}
+      {tab === 'results' && <Results branch={branch} branchLabel={branchLabel} canRun={canSetUp || user!.role === 'route_supervisor'} />}
       {tab === 'rules' && <Rules branch={branch} canEdit={canSetUp} />}
       {tab === 'places' && <Places branch={branch} canEdit={canSetUp} />}
     </div>
@@ -49,7 +49,10 @@ export default function TripVerification() {
 }
 
 // ── Results ────────────────────────────────────────────────────────────────
-function Results({ branch, branchLabel }: { branch: BranchCode; branchLabel: string }) {
+function Results({ branch, branchLabel, canRun }: { branch: BranchCode; branchLabel: string; canRun: boolean }) {
+  const [running, setRunning] = useState(false)
+  const [runMsg, setRunMsg] = useState<{ ok: boolean; message: string } | null>(null)
+  async function checkNow() { setRunning(true); setRunMsg(null); setRunMsg(await runTripCheck(date)); setRunning(false) }
   const [date, setDate] = useState(iso(new Date()))
   const [only, setOnly] = useState<CheckStatus | ''>('')
   const all = useTripChecks()
@@ -87,8 +90,12 @@ function Results({ branch, branchLabel }: { branch: BranchCode; branchLabel: str
       <div className="flex flex-wrap items-center gap-2">
         <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className="rounded-lg border border-black/15 bg-white px-3 py-2 text-sm text-navy outline-none focus:border-brand" />
         {lastRun && <span className="text-xs text-status-neutral">Last checked {new Date(lastRun).toLocaleString()}</span>}
-        <Button variant="secondary" className="ml-auto" onClick={downloadDay}><Download size={14} /> Download day for dry run</Button>
+        <div className="ml-auto flex gap-2">
+          {canRun && <Button variant="secondary" onClick={checkNow} disabled={running}><RefreshCw size={14} className={running ? 'animate-spin' : ''} /> {running ? 'Checking…' : 'Check now'}</Button>}
+          <Button variant="secondary" onClick={downloadDay}><Download size={14} /> Download day for dry run</Button>
+        </div>
       </div>
+      {runMsg && <div className={clsx('rounded-lg border px-3 py-2 text-sm', runMsg.ok ? 'border-status-good/30 bg-status-good/5 text-status-good' : 'border-status-warning/40 bg-status-warning/10 text-[#8a6d10]')}>{runMsg.message}</div>}
 
       {day.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
@@ -103,7 +110,7 @@ function Results({ branch, branchLabel }: { branch: BranchCode; branchLabel: str
         <div className="card flex flex-col items-center gap-2 px-6 py-12 text-center text-sm text-status-neutral">
           <ShieldCheck size={26} className="text-status-neutral/60" />
           <div>No Geotab results for {branchLabel} on this day yet.</div>
-          <div className="max-w-lg text-xs">The checks are written by the server job, which runs every 30 minutes once it is switched on (phase 2). Until then, use <b>Download day for dry run</b> and run <code className="rounded bg-canvas px-1">scripts/geotab-dryrun.ts</code> to see what it would find.</div>
+          <div className="max-w-lg text-xs">The server checks every 30 minutes; planned runs Geotab saw but nobody logged within 3 hours are auto-logged in Bus Allocation. Before it is switched on, use <b>Download day for dry run</b> and run <code className="rounded bg-canvas px-1">scripts/geotab-dryrun.ts</code> to see what it would find.</div>
         </div>
       ) : (
         <div className="card overflow-hidden">

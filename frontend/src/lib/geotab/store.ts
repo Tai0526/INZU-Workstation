@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react'
 import { getActor } from '@/lib/audit/actor'
 import type { BranchCode } from '@/lib/roles'
 import { createSyncTable } from '@/lib/supabase/syncTable'
+import { isSupabaseConfigured, requireSupabase } from '@/lib/supabase/client'
 import type { TripType } from '@/lib/operations/types'
 
 /**
@@ -20,7 +21,7 @@ export interface TripRule extends Audit {
   from_place: string; from_areas: string[]; to_places: string[]; to_areas: string[]
   window_from: string; window_to: string; active: boolean; notes: string
 }
-export type CheckStatus = 'confirmed' | 'ran_not_logged' | 'logged_not_seen' | 'not_run' | 'other_bus' | 'unplanned_run' | 'no_tracker' | 'pending'
+export type CheckStatus = 'confirmed' | 'auto_logged' | 'ran_not_logged' | 'logged_not_seen' | 'not_run' | 'other_bus' | 'unplanned_run' | 'no_tracker' | 'pending' | 'dismissed'
 export interface TripCheck extends Audit {
   id: string; branch: BranchCode; date: string; kind: 'plan' | 'logged' | 'geotab'
   plan_trip_id: string; allocation_id: string; fleet_no: string; trip_type: string; planned_time: string; route: string
@@ -28,15 +29,18 @@ export interface TripCheck extends Audit {
   rule_id: string; note: string; checked_at: string
 }
 
-export const STATUS_META: Record<CheckStatus, { label: string; tone: 'good' | 'warn' | 'bad' | 'neutral' }> = {
-  confirmed: { label: 'Confirmed by Geotab', tone: 'good' },
-  ran_not_logged: { label: 'Ran — not logged', tone: 'warn' },
-  logged_not_seen: { label: 'Logged — Geotab saw no run', tone: 'bad' },
+export type StatusTone = 'good' | 'auto' | 'warn' | 'bad' | 'neutral'
+export const STATUS_META: Record<CheckStatus, { label: string; tone: StatusTone }> = {
+  confirmed: { label: 'Verified', tone: 'good' },
+  auto_logged: { label: 'Auto-logged', tone: 'auto' },
+  ran_not_logged: { label: 'Ran, not logged', tone: 'warn' },
+  logged_not_seen: { label: 'Not seen by Geotab', tone: 'bad' },
   not_run: { label: 'Not run', tone: 'bad' },
-  other_bus: { label: 'Another bus ran it', tone: 'warn' },
-  unplanned_run: { label: 'Unplanned run', tone: 'warn' },
-  no_tracker: { label: 'No GPS from bus', tone: 'neutral' },
+  other_bus: { label: 'Ran by another bus', tone: 'warn' },
+  unplanned_run: { label: 'Unplanned, not logged', tone: 'warn' },
+  no_tracker: { label: 'No GPS', tone: 'neutral' },
   pending: { label: 'Waiting', tone: 'neutral' },
+  dismissed: { label: 'Not a trip', tone: 'neutral' },
 }
 
 // ── Seeds: used only in local mode (no database). In production the same rows
@@ -97,3 +101,30 @@ export const useGeoPlaces = () => useSyncExternalStore(geoPlacesStore.subscribe,
 export const useGeoAreas = () => useSyncExternalStore(geoAreasStore.subscribe, geoAreasStore.snapshot, geoAreasStore.snapshot)
 export const useTripRules = () => useSyncExternalStore(tripRulesStore.subscribe, tripRulesStore.snapshot, tripRulesStore.snapshot)
 export const useTripChecks = () => useSyncExternalStore(checks.subscribe, checks.load, checks.load)
+
+/** Mark a Geotab-only run "not a trip" (a positioning run, fuel trip…). The server job keeps it dismissed. */
+export function dismissCheck(id: string) {
+  const now = new Date().toISOString()
+  checks.commit(checks.load().map((c) => (c.id === id ? { ...c, status: 'dismissed' as const, note: `Marked not a trip by ${getActor().name}`, updated_by: getActor().name, updated_at: now } : c)))
+}
+
+/** Site wall-clock HH:MM (UTC+2) of an ISO time Geotab reported. */
+export function siteHM(iso: string, withSeconds = false): string {
+  const d = new Date(Date.parse(iso) + 2 * 3600_000)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}${withSeconds ? `:${p(d.getUTCSeconds())}` : ''}`
+}
+
+/** Ask the server to check now (otherwise it runs every 30 minutes). */
+export async function runTripCheck(date: string): Promise<{ ok: boolean; message: string }> {
+  if (!isSupabaseConfigured) return { ok: false, message: 'Checks run on the server — not available in local mode.' }
+  const { data, error } = await requireSupabase().functions.invoke('trip-check', { body: { date } })
+  if (error) {
+    let msg = error.message
+    try { const b = await (error as { context?: Response }).context?.json(); if (b?.error) msg = b.error } catch { /* keep msg */ }
+    return { ok: false, message: msg }
+  }
+  const s = (data?.summary ?? []) as { autoLogged: number; runs: number }[]
+  const auto = s.reduce((n, x) => n + x.autoLogged, 0), runs = s.reduce((n, x) => n + x.runs, 0)
+  return { ok: true, message: `Checked: ${runs} run${runs === 1 ? '' : 's'} seen by Geotab${auto ? `, ${auto} auto-logged` : ''}.` }
+}

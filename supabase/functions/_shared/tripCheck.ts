@@ -35,7 +35,7 @@ export interface GpsPt { dateTime: string; latitude: number; longitude: number; 
 /** A planned Daily Plan trip. */
 export interface PlanTrip { id: string; fleet_no: string; trip_type: TripType; from_location: string; to_location: string; departure_time: string }
 /** A run someone logged in Bus Allocation. plan_trip_id = the plan it fulfils, if linked. */
-export interface LoggedRun { id: string; fleet_no: string; trip_type: TripType; location: string; departure_time: string; plan_trip_id?: string }
+export interface LoggedRun { id: string; fleet_no: string; trip_type: TripType; location: string; departure_time: string; plan_trip_id?: string; auto?: boolean }
 
 // ── Outputs ─────────────────────────────────────────────────────────────────
 export interface Visit { place: string; enter: string; leave: string; stopped: boolean; areas: string[] }
@@ -43,14 +43,16 @@ export interface Movement { fleet: string; depart: string; arrive: string; from:
 export interface DetectedRun extends Movement { trip_type: TripType; rule_id: string; rule_name: string }
 
 export type CheckStatus =
-  | 'confirmed'        // planned/logged, and Geotab saw the run
+  | 'confirmed'        // logged, and Geotab saw the run ("Verified")
+  | 'auto_logged'      // planned, ran, nobody logged it in time, so the system logged it
   | 'ran_not_logged'   // Geotab saw the run, nobody logged it in time
   | 'logged_not_seen'  // logged, but Geotab saw no such run
   | 'not_run'          // planned, not logged, and Geotab saw nothing
   | 'other_bus'        // the planned bus didn't run it, but another bus did
   | 'unplanned_run'    // Geotab saw a run that matches no plan and no log
   | 'no_tracker'       // the bus sent no GPS, so nothing can be said
-  | 'pending'          // still inside the time people have to log it
+  | 'pending'          // still inside the time people have to log it (detected is set if it already ran)
+  | 'dismissed'        // an unplanned run someone marked "not a trip" (kept by the server job)
 export interface Check {
   id: string
   kind: 'plan' | 'logged' | 'geotab'
@@ -270,7 +272,7 @@ export function verifyDay(input: VerifyInput): Check[] {
     let note = ''
     const seen = (x: typeof runs[number]) => `left ${x.r.from} ${siteHM(x.r.depart, off)}, reached ${x.r.to} ${siteHM(x.r.arrive, off)}`
     if (ran) {
-      status = log ? 'confirmed' : due ? 'ran_not_logged' : 'pending'
+      status = log ? (log.auto ? 'auto_logged' : 'confirmed') : due ? 'ran_not_logged' : 'pending'
       note = seen(ran) + (!log && due ? ` — not logged within ${grace / 60} h` : '')
     } else if (other) {
       status = 'other_bus'
@@ -323,12 +325,14 @@ export function verifyDay(input: VerifyInput): Check[] {
 }
 
 export const STATUS_LABEL: Record<CheckStatus, string> = {
-  confirmed: 'Confirmed by Geotab',
-  ran_not_logged: 'Ran — not logged',
-  logged_not_seen: 'Logged — Geotab saw no run',
+  confirmed: 'Verified',
+  auto_logged: 'Auto-logged',
+  ran_not_logged: 'Ran, not logged',
+  logged_not_seen: 'Not seen by Geotab',
   not_run: 'Not run',
-  other_bus: 'Another bus ran it',
-  unplanned_run: 'Unplanned run',
-  no_tracker: 'No GPS from bus',
+  other_bus: 'Ran by another bus',
+  unplanned_run: 'Unplanned run (not logged)',
+  no_tracker: 'No GPS',
   pending: 'Waiting',
+  dismissed: 'Not a trip',
 }

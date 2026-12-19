@@ -37,6 +37,11 @@ export interface Allocation extends Audited {
   planned_km: number // the route's distance — shown as mileage, not typed
   notes: string
   plan_trip_id?: string // the Daily Plan trip this run fulfils (links actual ↔ plan)
+  // Who logged it: unset/'' = a person; 'auto' = the Geotab trip-check job (it ran,
+  // was planned, nobody logged it within 3 h; passengers = bus capacity);
+  // 'auto_corrected' = an auto-logged run a person has since corrected.
+  // Only set by the server job, so writing it needs migration 0010.
+  source?: '' | 'auto' | 'auto_corrected'
 }
 export type AllocationInput = Omit<Allocation, 'id' | 'created_by' | 'created_at' | 'updated_by' | 'updated_at'>
 

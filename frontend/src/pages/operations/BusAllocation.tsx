@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import {
   Plus, Pencil, Trash2, Upload, Download, CheckCircle2, AlertTriangle, UploadCloud, FileText, FileType, Mail,
-  Clock, Users, Bus, Check, Minus, ArrowRightLeft, Lock,
+  Clock, Users, Bus, Check, Minus, ArrowRightLeft, Lock, Satellite, Bot, EyeOff,
 } from 'lucide-react'
 import { useAuth } from '@/auth/AuthContext'
 import { ROLES, BRANCHES, type BranchCode } from '@/lib/roles'
@@ -12,7 +12,7 @@ import SearchableSelect from '@/components/ui/SearchableSelect'
 import { useVehicles } from '@/lib/fleet/store'
 import { useDrivers } from '@/lib/drivers/store'
 import { useAllocations, allocationsStore, useDailyPlan, useAllocPlanLinks, allocPlanLinks } from '@/lib/operations/store'
-import { useTripChecks } from '@/lib/geotab/store'
+import { useTripChecks, dismissCheck, siteHM, type TripCheck } from '@/lib/geotab/store'
 import StatusPill from '@/components/geotab/StatusPill'
 import { type Allocation, type AllocationInput, type DailyPlanTrip, type TripType, TRIP_LABEL, DEFAULT_TO_LOCATION } from '@/lib/operations/types'
 import { useLocations } from '@/lib/operations/locations'
@@ -42,6 +42,35 @@ const splitRoute = (location: string, type: TripType): [string, string] => {
 const isPlannedRun = (a: Allocation, plannedIds: Set<string>) => plannedIds.has(a.id)
 // Quick-pick reasons offered when logging a run (free text is still allowed).
 const RUN_REASONS = ['Breakdown', 'Tyre puncture', 'Delay', 'Traffic', 'No passengers', 'Late driver']
+// "INZ 067", "INZ67", "inz-67" → INZ67, so Workstation and Geotab bus names compare.
+const canonFleet = (s: string) => { const m = String(s || '').toUpperCase().match(/INZ\s*0*(\d+)/); return m ? `INZ${parseInt(m[1], 10)}` : String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '') }
+const isAuto = (a?: Allocation) => a?.source === 'auto' || a?.source === 'auto_corrected'
+type RunModalState = { open: boolean; editing: Allocation | null; prefill?: AllocationInput }
+
+/** What Geotab saw, as "INZ 226 left Main Mine Gate 06:12:31, reached Kisasa 06:48:05". */
+function seenLine(c: TripCheck) {
+  const d = c.detected!
+  return `${d.fleet} left ${d.from} ${siteHM(d.depart, true)}, reached ${d.to} ${siteHM(d.arrive, true)}`
+}
+/** The Geotab time beside a verdict; tap for the exact times. */
+function GeotabTime({ check, open, onToggle }: { check?: TripCheck; open: boolean; onToggle: () => void }) {
+  if (!check?.detected) return null
+  return (
+    <button onClick={onToggle} title="Exact times from Geotab" className="inline-flex items-center gap-1 rounded-full border border-black/10 px-1.5 py-0.5 text-[11px] font-medium text-navy hover:bg-canvas">
+      <Satellite size={11} className="text-status-neutral" /> {siteHM(check.detected.depart)}
+    </button>
+  )
+}
+function GeotabDetail({ check }: { check?: TripCheck }) {
+  if (!check) return null
+  return (
+    <div className="mt-1.5 rounded-lg bg-canvas px-2 py-1.5 text-[11px] text-status-neutral">
+      {check.detected ? <>Geotab: <span className="font-medium text-navy">{seenLine(check)}</span></> : check.note}
+      {check.detected && check.status !== 'confirmed' && check.note && <div>{check.note}</div>}
+      <div className="mt-0.5 opacity-70">Checked {new Date(check.checked_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</div>
+    </div>
+  )
+}
 
 // ── Reports (PDF + Word + email) — built from the actuals ─────────────────────
 function allocReport(date: string, branchLabel: string, pickups: Allocation[], knockoffs: Allocation[], plannedIds: Set<string>): ReportInput {
@@ -104,7 +133,8 @@ export default function BusAllocation() {
 
   const [date, setDate] = useState(today)
   const [multiOpen, setMultiOpen] = useState(false)
-  const [runModal, setRunModal] = useState<{ open: boolean; editing: Allocation | null }>({ open: false, editing: null })
+  const [runModal, setRunModal] = useState<RunModalState>({ open: false, editing: null })
+  const allChecks = useTripChecks()
   const [importOpen, setImportOpen] = useState(false)
   const [emailOpen, setEmailOpen] = useState(false)
   const [tripScope, setTripScope] = useState<'day' | 'month' | 'all'>('month')
@@ -131,6 +161,23 @@ export default function BusAllocation() {
     [dayRuns, links, planIds],
   )
   const unplanned = dayRuns.filter((a) => !plannedIds.has(a.id))
+  // Geotab's verdicts for the day (written by the trip-check job every 30 min).
+  const dayChecks = useMemo(() => allChecks.filter((c) => c.branch === branch && c.date === date), [allChecks, branch, date])
+  const planCheck = useMemo(() => new Map(dayChecks.filter((c) => c.kind === 'plan').map((c) => [c.plan_trip_id, c])), [dayChecks])
+  const runCheck = useMemo(() => new Map(dayChecks.filter((c) => c.kind === 'logged').map((c) => [c.allocation_id, c])), [dayChecks])
+  // Runs Geotab saw that nobody planned or logged — hidden once someone logs that bus at that time.
+  const geoRuns = useMemo(() => dayChecks.filter((c) => c.kind === 'geotab' && c.status === 'unplanned_run'
+    && !dayRuns.some((a) => canonFleet(a.fleet_no) === canonFleet(c.fleet_no) && a.departure_time === c.planned_time))
+    .sort((a, b) => a.planned_time.localeCompare(b.planned_time)), [dayChecks, dayRuns])
+  const verifiedCount = dayChecks.filter((c) => c.status === 'confirmed').length
+  function logGeotabRun(c: TripCheck) {
+    const veh = vehicles.find((v) => canonFleet(v.fleet_no) === canonFleet(c.fleet_no))
+    setRunModal({ open: true, editing: null, prefill: {
+      branch, date, trip_type: (c.trip_type || 'pickup') as TripType, driver_name: '', fleet_no: veh?.fleet_no ?? c.fleet_no, reg_no: veh?.reg_plate ?? '',
+      route_id: '', location: c.route, departure_time: c.planned_time, passengers: veh?.capacity ?? null, planned_km: 0,
+      notes: c.detected ? `Seen by Geotab: ${seenLine(c)}` : 'Seen by Geotab',
+    } })
+  }
   const pendingPlan = dayPlan.filter((t) => !actualByPlan.has(t.id))
   const loggedPlan = dayPlan.filter((t) => actualByPlan.has(t.id))
   const pickups = dayRuns.filter((r) => r.trip_type === 'pickup')
@@ -178,11 +225,12 @@ export default function BusAllocation() {
         <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className="rounded-lg border border-black/15 bg-white px-3 py-2 text-sm text-navy outline-none focus:border-brand" />
         {date === today() && <span className="rounded-full bg-status-good/10 px-2 py-0.5 text-xs font-medium text-status-good">Today</span>}
       </div>
-      <div className="grid grid-cols-3 gap-2 sm:grid-cols-5">
+      <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
         {stat('Planned', dayPlan.length)}
         {stat('Logged', loggedCount, loggedCount > 0 ? 'good' : 'neutral')}
         {stat('Not yet run', missingCount, missingCount > 0 ? 'warning' : 'neutral')}
-        {stat('Unplanned', unplanned.length, unplanned.length > 0 ? 'warning' : 'neutral')}
+        {stat('Verified by Geotab', verifiedCount, verifiedCount > 0 ? 'good' : 'neutral')}
+        {stat('Unplanned', unplanned.length + geoRuns.length, unplanned.length + geoRuns.length > 0 ? 'warning' : 'neutral')}
         {stat('Passengers', totalPax, 'good')}
       </div>
 
@@ -212,18 +260,19 @@ export default function BusAllocation() {
                 <p className="text-sm text-status-neutral">Every planned run is logged — see <span className="font-medium text-navy">Logged runs</span> below. {canPlan && 'Use "Add run" for any bus that ran but wasn\'t planned.'}</p>
               ) : (
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                  {pendingPlan.map((t) => <PlanCard key={t.id} trip={t} actual={actualByPlan.get(t.id)} canPlan={canPlan} isAdmin={isAdmin} branch={branch} date={date} vehicles={vehicles} drivers={drivers} />)}
+                  {pendingPlan.map((t) => <PlanCard key={t.id} trip={t} actual={actualByPlan.get(t.id)} check={planCheck.get(t.id)} canPlan={canPlan} isAdmin={isAdmin} branch={branch} date={date} vehicles={vehicles} drivers={drivers} />)}
                 </div>
               )}
             </Section>
           )}
 
-          <Section title="Unplanned runs" hint={unplanned.length ? `${unplanned.length} extra` : 'none'}>
-            {unplanned.length === 0 ? (
+          <Section title="Unplanned runs" hint={unplanned.length + geoRuns.length ? `${unplanned.length} logged${geoRuns.length ? ` · ${geoRuns.length} seen by Geotab, not logged` : ''}` : 'none'}>
+            {unplanned.length === 0 && geoRuns.length === 0 ? (
               <p className="text-sm text-status-neutral">No unplanned runs. {canPlan && 'Use "Add run" if a bus runs that wasn\'t planned.'}</p>
             ) : (
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {unplanned.map((a) => <ActualCard key={a.id} run={a} canPlan={canPlan} onEdit={() => setRunModal({ open: true, editing: a })} />)}
+                {geoRuns.map((c) => <GeotabRunCard key={c.id} check={c} canPlan={canPlan} onLog={() => logGeotabRun(c)} />)}
+                {unplanned.map((a) => <ActualCard key={a.id} run={a} check={runCheck.get(a.id)} canPlan={canPlan} onEdit={() => setRunModal({ open: true, editing: a })} />)}
               </div>
             )}
           </Section>
@@ -231,7 +280,7 @@ export default function BusAllocation() {
           {loggedPlan.length > 0 && (
             <Section title="Logged runs" hint={`${loggedPlan.length} final`}>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {loggedPlan.map((t) => <PlanCard key={t.id} trip={t} actual={actualByPlan.get(t.id)} canPlan={canPlan} isAdmin={isAdmin} branch={branch} date={date} vehicles={vehicles} drivers={drivers} />)}
+                {loggedPlan.map((t) => <PlanCard key={t.id} trip={t} actual={actualByPlan.get(t.id)} check={planCheck.get(t.id)} canPlan={canPlan} isAdmin={isAdmin} branch={branch} date={date} vehicles={vehicles} drivers={drivers} />)}
               </div>
             </Section>
           )}
@@ -317,10 +366,12 @@ function TypePill({ type }: { type: TripType }) {
 
 // A planned trip with inline passenger logging — the core mobile action.
 // Once logged a run is FINAL (locked); only an administrator can re-open it.
-function PlanCard({ trip, actual, canPlan, isAdmin, branch, date, vehicles, drivers }: { trip: DailyPlanTrip; actual?: Allocation; canPlan: boolean; isAdmin: boolean; branch: BranchCode; date: string; vehicles: any[]; drivers: any[] }) {
-  // Geotab's verdict on this planned trip (written by the verifier job), if any.
-  const check = useTripChecks().find((c) => c.plan_trip_id === trip.id && c.kind === 'plan')
+function PlanCard({ trip, actual, check, canPlan, isAdmin, branch, date, vehicles, drivers }: { trip: DailyPlanTrip; actual?: Allocation; check?: TripCheck; canPlan: boolean; isAdmin: boolean; branch: BranchCode; date: string; vehicles: any[]; drivers: any[] }) {
+  // `check` = Geotab's verdict on this planned trip (from the trip-check job), if any.
   const [open, setOpen] = useState(false)
+  const [detail, setDetail] = useState(false)
+  // An auto-logged run carries the bus's capacity as passengers until someone enters the real count.
+  const needsCount = actual?.source === 'auto'
   const [pax, setPax] = useState('')
   const [time, setTime] = useState('')
   const [fleet, setFleet] = useState('')
@@ -349,7 +400,7 @@ function PlanCard({ trip, actual, canPlan, isAdmin, branch, date, vehicles, driv
     }
     // Link the run to its plan via app_config (not a table column) so it persists
     // even if the live DB lacks the optional plan_trip_id column.
-    if (actual) allocationsStore.update(actual.id, payload)
+    if (actual) allocationsStore.update(actual.id, needsCount ? { ...payload, source: 'auto_corrected' as const } : payload)
     else { const created = allocationsStore.add(payload); allocPlanLinks.set(created.id, trip.id) }
     setOpen(false)
   }
@@ -359,9 +410,17 @@ function PlanCard({ trip, actual, canPlan, isAdmin, branch, date, vehicles, driv
       <div className="flex items-center gap-2">
         <TypePill type={trip.trip_type} />
         <span className="inline-flex items-center gap-1 text-xs text-status-neutral"><Clock size={12} /> {trip.departure_time || '—'}</span>
-        {actual && <span className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-status-good"><CheckCircle2 size={13} /> Logged</span>}
-        {check && check.status !== 'pending' && <span title={check.note} className={actual ? '' : 'ml-auto'}><StatusPill status={check.status} /></span>}
+        <span className="ml-auto flex items-center gap-1.5">
+          {actual ? (
+            isAuto(actual) ? <StatusPill status="auto_logged" label={actual.source === 'auto_corrected' ? 'Auto-logged · corrected' : 'Auto-logged'} />
+              : check && check.status !== 'pending' ? <StatusPill status={check.status} />
+                : <span className="inline-flex items-center gap-1 text-xs font-medium text-status-good"><CheckCircle2 size={13} /> Logged</span>
+          ) : check?.status === 'pending' && check.detected ? <StatusPill status="pending" label={`Ran · log by ${addHours(trip.departure_time, 3)}`} />
+            : check && check.status !== 'pending' ? <StatusPill status={check.status} /> : null}
+          <GeotabTime check={check} open={detail} onToggle={() => setDetail((d) => !d)} />
+        </span>
       </div>
+      {detail && <GeotabDetail check={check} />}
       <div className="mt-2 flex items-center gap-2">
         <span className="inline-flex items-center gap-1 font-semibold text-navy"><Bus size={14} className="text-status-neutral" /> {trip.fleet_no || '—'}</span>
         <span className="truncate text-sm text-status-neutral">{trip.driver_name || 'No driver'}</span>
@@ -376,10 +435,16 @@ function PlanCard({ trip, actual, canPlan, isAdmin, branch, date, vehicles, driv
             {busChanged && <span className="inline-flex items-center gap-1 rounded bg-status-warning/15 px-1.5 py-0.5 text-[11px] text-[#8a6d10]"><ArrowRightLeft size={11} /> bus {actual.fleet_no} (planned {trip.fleet_no})</span>}
             {driverChanged && <span className="rounded bg-status-warning/15 px-1.5 py-0.5 text-[11px] text-[#8a6d10]">driver {actual.driver_name}</span>}
           </div>
-          {actual.notes && <div className="text-xs text-status-neutral">Reason: <span className="font-medium text-navy">{actual.notes}</span></div>}
+          {actual.notes && <div className="text-xs text-status-neutral">{isAuto(actual) ? '' : 'Reason: '}<span className="font-medium text-navy">{actual.notes}</span></div>}
+          {needsCount && (
+            <div className="flex items-start gap-1.5 rounded-lg bg-brand-tint/60 px-2 py-1.5 text-[11px] text-brand">
+              <Bot size={12} className="mt-px shrink-0" /> Logged by the system from Geotab — passengers are the bus's seats until someone enters the real count.
+            </div>
+          )}
           <div className="flex items-center gap-2 pt-0.5">
             <span className="inline-flex items-center gap-1 rounded-full bg-navy/5 px-2 py-0.5 text-[11px] font-medium text-navy"><Lock size={11} /> Final</span>
-            {isAdmin && <button onClick={begin} className="ml-auto text-xs font-medium text-brand hover:underline">Correct (admin)</button>}
+            {needsCount && canPlan ? <button onClick={begin} className="ml-auto text-xs font-semibold text-brand hover:underline">Enter real count</button>
+              : isAdmin && <button onClick={begin} className="ml-auto text-xs font-medium text-brand hover:underline">Correct (admin)</button>}
           </div>
         </div>
       )}
@@ -431,14 +496,20 @@ function PlanCard({ trip, actual, canPlan, isAdmin, branch, date, vehicles, driv
 }
 
 // An unplanned (ad-hoc) actual run.
-function ActualCard({ run, canPlan, onEdit }: { run: Allocation; canPlan: boolean; onEdit: () => void }) {
+function ActualCard({ run, check, canPlan, onEdit }: { run: Allocation; check?: TripCheck; canPlan: boolean; onEdit: () => void }) {
+  const [detail, setDetail] = useState(false)
   return (
     <div className="rounded-xl border border-status-warning/30 bg-status-warning/[0.04] p-3">
       <div className="flex items-center gap-2">
         <TypePill type={run.trip_type} />
         <span className="inline-flex items-center gap-1 text-xs text-status-neutral"><Clock size={12} /> {run.departure_time || '—'}</span>
-        <span className="ml-auto rounded bg-status-warning/15 px-1.5 py-0.5 text-[11px] font-medium text-[#8a6d10]">Unplanned</span>
+        <span className="ml-auto flex items-center gap-1.5">
+          {check && check.status !== 'pending' && <StatusPill status={check.status} />}
+          <GeotabTime check={check} open={detail} onToggle={() => setDetail((d) => !d)} />
+          <span className="rounded bg-status-warning/15 px-1.5 py-0.5 text-[11px] font-medium text-[#8a6d10]">Unplanned</span>
+        </span>
       </div>
+      {detail && <GeotabDetail check={check} />}
       <div className="mt-2 flex items-center gap-2">
         <span className="inline-flex items-center gap-1 font-semibold text-navy"><Bus size={14} className="text-status-neutral" /> {run.fleet_no || '—'}</span>
         <span className="truncate text-sm text-status-neutral">{run.driver_name || 'No driver'}</span>
@@ -451,6 +522,34 @@ function ActualCard({ run, canPlan, onEdit }: { run: Allocation; canPlan: boolea
       </div>
     </div>
   )
+}
+
+// A run Geotab saw that nobody planned or logged — log it, or mark it "not a trip".
+function GeotabRunCard({ check, canPlan, onLog }: { check: TripCheck; canPlan: boolean; onLog: () => void }) {
+  return (
+    <div className="rounded-xl border border-dashed border-brand/50 bg-brand-tint/20 p-3">
+      <div className="flex items-center gap-2">
+        {check.trip_type && <TypePill type={check.trip_type as TripType} />}
+        <span className="inline-flex items-center gap-1 text-xs text-status-neutral"><Satellite size={12} /> {check.planned_time}</span>
+        <span className="ml-auto"><StatusPill status="unplanned_run" /></span>
+      </div>
+      <div className="mt-2 flex items-center gap-2"><span className="inline-flex items-center gap-1 font-semibold text-navy"><Bus size={14} className="text-status-neutral" /> {check.fleet_no}</span></div>
+      <div className="mt-0.5 text-xs text-status-neutral">{check.route}</div>
+      {check.detected && <div className="mt-1.5 text-[11px] text-status-neutral">Geotab: <span className="text-navy">{seenLine(check)}</span></div>}
+      {canPlan && (
+        <div className="mt-2 flex items-center gap-3 border-t border-black/5 pt-2">
+          <button onClick={onLog} className="inline-flex items-center gap-1 text-xs font-semibold text-brand hover:underline"><Plus size={12} /> Log it</button>
+          <button onClick={() => confirm('Mark this as not a passenger trip (e.g. positioning or fuel run)?') && dismissCheck(check.id)} className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-status-neutral hover:underline"><EyeOff size={12} /> Not a trip</button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+const addHours = (hm: string, h: number) => {
+  const [a, b] = (hm || '00:00').split(':').map(Number)
+  const m = (a * 60 + b + h * 60) % 1440
+  return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`
 }
 
 // ── Power-user bulk entry — same fields as "Add run", as a sheet for PC ───────
@@ -525,25 +624,26 @@ function MultiRunModal({ open, onClose, branch, date, vehicles, drivers, locatio
   )
 }
 
-function RunModal({ state, onClose, branch, date, vehicles, drivers, locations }: { state: { open: boolean; editing: Allocation | null }; onClose: () => void; branch: BranchCode; date: string; vehicles: any[]; drivers: any[]; locations: string[] }) {
+function RunModal({ state, onClose, branch, date, vehicles, drivers, locations }: { state: RunModalState; onClose: () => void; branch: BranchCode; date: string; vehicles: any[]; drivers: any[]; locations: string[] }) {
   const e = state.editing
   const otherOptions = useMemo(() => locations.filter((l) => !GATES.includes(l)).map((l) => ({ value: l, label: l })), [locations])
   const [f, setF] = useState<AllocationInput>(blank(branch, date))
   const [gate, setGate] = useState(DEFAULT_TO_LOCATION) // the mine-gate end (Main Mine Gate / TWE)
   const [other, setOther] = useState('') // the searchable end (where workers are collected / dropped)
   const [key, setKey] = useState('')
-  const k = (e?.id ?? 'new') + String(state.open)
+  const src: AllocationInput | null = e ?? state.prefill ?? null // editing, or logging a run Geotab saw
+  const k = (e?.id ?? (state.prefill ? `geo|${state.prefill.fleet_no}|${state.prefill.departure_time}` : 'new')) + String(state.open)
   if (state.open && k !== key) {
     setKey(k)
-    if (e) {
-      setF({ ...e })
+    if (src) {
+      setF({ ...src })
       // Recover From/To from the stored "From → To" route (older rows store one place).
-      const parts = (e.location || '').split('→').map((s) => s.trim()).filter(Boolean)
-      const from = parts.length === 2 ? parts[0] : (e.trip_type === 'pickup' ? (e.location || '') : DEFAULT_TO_LOCATION)
-      const to = parts.length === 2 ? parts[1] : (e.trip_type === 'pickup' ? DEFAULT_TO_LOCATION : (e.location || ''))
-      const g = e.trip_type === 'pickup' ? to : from
+      const parts = (src.location || '').split('→').map((s) => s.trim()).filter(Boolean)
+      const from = parts.length === 2 ? parts[0] : (src.trip_type === 'pickup' ? (src.location || '') : DEFAULT_TO_LOCATION)
+      const to = parts.length === 2 ? parts[1] : (src.trip_type === 'pickup' ? DEFAULT_TO_LOCATION : (src.location || ''))
+      const g = src.trip_type === 'pickup' ? to : from
       setGate(GATES.includes(g) ? g : DEFAULT_TO_LOCATION)
-      setOther(e.trip_type === 'pickup' ? from : to)
+      setOther(src.trip_type === 'pickup' ? from : to)
     } else { setF(blank(branch, date)); setGate(DEFAULT_TO_LOCATION); setOther('') }
   }
   function set<K extends keyof AllocationInput>(kk: K, v: AllocationInput[K]) { setF((p) => ({ ...p, [kk]: v })) }
@@ -569,7 +669,7 @@ function RunModal({ state, onClose, branch, date, vehicles, drivers, locations }
   )
 
   return (
-    <Modal open={state.open} onClose={onClose} title={e ? 'Edit run' : 'Add run'} subtitle="An ad-hoc run (or a correction). Search the bus & driver; the mine-gate end defaults in." footer={<><Button variant="secondary" onClick={onClose}>Cancel</Button><Button onClick={save} disabled={!f.fleet_no.trim()}>Save run</Button></>}>
+    <Modal open={state.open} onClose={onClose} title={e ? 'Edit run' : state.prefill ? 'Log run seen by Geotab' : 'Add run'} subtitle="An ad-hoc run (or a correction). Search the bus & driver; the mine-gate end defaults in." footer={<><Button variant="secondary" onClick={onClose}>Cancel</Button><Button onClick={save} disabled={!f.fleet_no.trim()}>Save run</Button></>}>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <label className="block"><span className="mb-1 block text-xs font-medium text-navy">Trip type</span>
           <select className={inputCls} value={f.trip_type} onChange={(ev) => set('trip_type', ev.target.value as TripType)}>

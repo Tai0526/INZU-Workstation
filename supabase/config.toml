@@ -11,3 +11,8 @@ verify_jwt = false
 # JWT is checked inside the function (admin JWT or the cron secret), so the
 # platform gate is off - pg_cron calls with x-cron-secret, not a user token.
 verify_jwt = false
+
+[functions.trip-check]
+# Called by pg_cron (x-cron-secret) and by operations users' "Check now"
+# (JWT checked inside the function), so the platform gate is off.
+verify_jwt = false

@@ -152,3 +152,11 @@ test('checking again gives the same ids (rows update, never duplicate)', () => {
   const b = verifyDay({ date: '2026-12-21', nowIso: at('13:00'), plan, logged, detected, reporting }).map((c) => c.id)
   assert.deepEqual(a, b)
 })
+
+test('a planned run the system logged itself is "auto-logged", not "verified"', () => {
+  const plan = [{ id: 'A1', fleet_no: 'INZ 226', trip_type: 'knockoff' as const, from_location: 'Main Mine Gate', to_location: 'Kisasa', departure_time: '07:00' }]
+  const logged = [{ id: 'AL-auto-A1', fleet_no: 'INZ 226', trip_type: 'knockoff' as const, location: 'Main Mine Gate → Kisasa', departure_time: '07:05', plan_trip_id: 'A1', auto: true }]
+  const detected = [{ fleet: 'INZ 226', depart: '2026-12-19T05:05:00Z', arrive: '2026-12-19T05:40:00Z', from: 'Main Mine Gate', to: 'Kisasa', fromAreas: [], toAreas: [], trip_type: 'knockoff' as const, rule_id: 'R', rule_name: 'Morning knock-off' }]
+  const [c] = verifyDay({ date: '2026-12-19', nowIso: '2026-12-19T12:00:00Z', plan, logged, detected, reporting: new Set(['INZ226']) })
+  assert.equal(c.status, 'auto_logged')
+})
