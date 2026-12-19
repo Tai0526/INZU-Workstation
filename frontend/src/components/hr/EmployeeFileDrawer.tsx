@@ -490,7 +490,7 @@ function SalaryTab({ salary, onChange, canManage, takenDays }: { salary: SalaryI
             <div className="flex items-center justify-between border-t border-black/10 pt-1"><span className="font-medium text-navy">Gross</span><b className="text-navy">{money(gross)}</b></div>
           </div>
         )}
-        <p className="mt-1.5 text-[11px] text-status-neutral">Gratuity is mandatory and added automatically at {tax.gratuity_rate}% of basic — don't add it as an allowance. Its rate is set in <Link to="/payroll/taxes" className="font-medium text-brand hover:underline">Payroll → Taxes</Link>.</p>
+        <p className="mt-1.5 text-[11px] text-status-neutral">Gratuity is mandatory and added automatically at {tax.gratuity_rate}% of basic — don't add it as an allowance. </p>
       </Section>
 
       <Section icon={CalendarDays} title="Leave cost">

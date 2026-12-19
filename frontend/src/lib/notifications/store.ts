@@ -18,6 +18,7 @@ import { checklistFaults, spareLow, pmService, DEFAULT_PM, inspectionStatus, typ
 import { useEmployeeFiles, contractExpiry } from '@/lib/hr/employeeFile'
 import { useReqs as usePettyReqs, useLedger as usePettyLedger, useActingApprover } from '@/lib/pettycash/store'
 import { fmtK, balanceOf } from '@/lib/pettycash/types'
+import { isRetired } from '@/lib/permissions'
 import { registerCrossTabSync } from '@/lib/storage/sync'
 
 /**
@@ -396,7 +397,7 @@ export function useNotifications(branch: BranchCode, role?: RoleKey, userName?: 
   // ── Petty cash — every party alerted at each handoff; the requester is notified
   //    of the outcome via forName (approved / paid / rejected). ──
   const actingName = pettyActing?.name
-  for (const q of pettyReqs) {
+  for (const q of isRetired('petty_cash') ? [] : pettyReqs) {
     if (q.branch !== branch) continue
     const amt = fmtK(q.amount)
     if (q.status === 'pending') {
@@ -422,7 +423,7 @@ export function useNotifications(branch: BranchCode, role?: RoleKey, userName?: 
     }
   }
   const pettyBal = balanceOf(pettyLedger.filter((e) => e.branch === branch))
-  if (pettyBal < 0) items.push({
+  if (pettyBal < 0 && !isRetired('petty_cash')) items.push({
     id: 'petty:overdrawn', severity: 'critical', audience: [...PETTY_CUSTODIAN, ...OPS_DECIDERS],
     title: 'Petty cash overdrawn', detail: `Balance is ${fmtK(pettyBal)}. Top up the float and record where any borrowed cash came from.`, date: today, link: '/petty-cash',
   })

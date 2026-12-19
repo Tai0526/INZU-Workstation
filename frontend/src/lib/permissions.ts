@@ -27,7 +27,15 @@ export const MODULE_LABEL: Record<ModuleKey, string> = {
   operations: 'Operations', mileage: 'Mileage', fuel: 'Fuel', safety: 'Safety', workshop: 'Workshop', payroll: 'Payroll',
   hr: 'HR', petty_cash: 'Petty Cash', documents: 'Documents', admin: 'Admin',
 }
-export const MODULE_KEYS = Object.keys(MODULE_LABEL) as ModuleKey[]
+/**
+ * Retired modules — hidden from everyone (menu, pages, notifications, permission
+ * editor), Administrator included. Their code and stored data are left as they
+ * are, so a module can come back by taking it off this list. Safety fines and
+ * HR files still use Payroll's data code (deductions, tax config) directly.
+ */
+export const RETIRED_MODULES: ReadonlySet<ModuleKey> = new Set<ModuleKey>(['payroll', 'petty_cash'])
+export const isRetired = (m: ModuleKey) => RETIRED_MODULES.has(m)
+export const MODULE_KEYS = (Object.keys(MODULE_LABEL) as ModuleKey[]).filter((m) => !RETIRED_MODULES.has(m))
 
 /**
  * Baseline every authenticated role gets. Editable role defaults sit on top of
@@ -128,6 +136,7 @@ export function effectiveMap(role: RoleKey): PermMap {
 
 /** Effective permission for a role on a module (role default + active user override). */
 export function permFor(role: RoleKey, module: ModuleKey): Permission {
+  if (RETIRED_MODULES.has(module)) return 'none'
   // The Administrator always has full access — it can never be locked out.
   if (role === 'administrator') return 'edit'
   let p: Permission = effectiveMap(role)[module] ?? 'none'

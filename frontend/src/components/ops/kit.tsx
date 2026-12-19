@@ -195,3 +195,49 @@ export function ExportMenu({ items, disabled, label = 'Export' }: { items: { lab
     </div>
   )
 }
+
+// ── Pick several values from a list (e.g. several buses) ──────────────────
+export function MultiSelect({ options, value, onChange, allLabel, noun, className }: {
+  options: string[]; value: string[]; onChange: (v: string[]) => void; allLabel: string; noun: [string, string]; className?: string
+}) {
+  const [open, setOpen] = useState(false)
+  const [q, setQ] = useState('')
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!open) return
+    const close = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false) }
+    document.addEventListener('mousedown', close)
+    return () => document.removeEventListener('mousedown', close)
+  }, [open])
+  const sel = new Set(value)
+  const label = value.length === 0 ? allLabel : value.length <= 2 ? value.join(', ') : `${value.length} ${noun[1]}`
+  const list = options.filter((o) => !q.trim() || o.toLowerCase().includes(q.trim().toLowerCase()))
+  const toggle = (o: string) => onChange(sel.has(o) ? value.filter((x) => x !== o) : [...value, o])
+  return (
+    <div ref={ref} className={clsx('relative', className)}>
+      <button type="button" onClick={() => setOpen((o) => !o)} aria-label={`Filter by ${noun[0]}`}
+        className={clsx('flex w-full items-center gap-1.5 rounded-lg border px-3 py-2 text-left text-sm outline-none', value.length ? 'border-navy bg-navy/5 font-medium text-navy' : 'border-black/15 bg-white text-navy')}>
+        <span className="flex-1 truncate">{label}</span>
+        <ChevronDown size={14} className={clsx('shrink-0 text-status-neutral transition', open && 'rotate-180')} />
+      </button>
+      {open && (
+        <div className="absolute left-0 z-30 mt-1 w-56 rounded-lg border border-black/10 bg-white p-2 shadow-lg">
+          <input autoFocus value={q} onChange={(e) => setQ(e.target.value)} placeholder={`Find a ${noun[0]}…`}
+            className="mb-1.5 w-full rounded-md border border-black/15 px-2 py-1.5 text-sm outline-none focus:border-brand" />
+          <div className="mb-1 flex items-center justify-between px-1 text-[11px]">
+            <button type="button" onClick={() => onChange([...new Set([...value, ...list])])} className="font-medium text-brand hover:underline">Select {q ? 'shown' : 'all'}</button>
+            {value.length > 0 && <button type="button" onClick={() => onChange([])} className="font-medium text-status-neutral hover:text-navy">Clear ({value.length})</button>}
+          </div>
+          <div className="max-h-56 overflow-y-auto">
+            {list.map((o) => (
+              <label key={o} className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-sm text-navy hover:bg-canvas">
+                <input type="checkbox" checked={sel.has(o)} onChange={() => toggle(o)} className="accent-[rgb(var(--brand-rgb))]" /> {o}
+              </label>
+            ))}
+            {list.length === 0 && <p className="px-1.5 py-2 text-xs text-status-neutral">No match.</p>}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

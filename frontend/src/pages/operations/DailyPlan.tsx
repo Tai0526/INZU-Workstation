@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Plus, Pencil, Trash2, Download, FileText, ArrowRight, Bus, Clock, Check, MapPin, X, Search, CalendarRange, Repeat, ChevronDown } from 'lucide-react'
-import { AttentionStrip, DayNav, ExportMenu, FilterChips, IssueTag, PeriodHeading, PeriodRow, SearchBox, Segmented, StatTile, periodOf, type PeriodKey } from '@/components/ops/kit'
+import { Plus, Pencil, Trash2, Download, FileText, ArrowRight, Bus, Clock, Check, MapPin, X, Search, CalendarRange, Repeat, ChevronDown, ArrowUp, ArrowDown } from 'lucide-react'
+import { AttentionStrip, DayNav, MultiSelect, ExportMenu, FilterChips, IssueTag, PeriodHeading, PeriodRow, SearchBox, Segmented, StatTile, periodOf, type PeriodKey } from '@/components/ops/kit'
 import clsx from 'clsx'
 import { useAuth } from '@/auth/AuthContext'
 import { ROLES, BRANCHES, type BranchCode } from '@/lib/roles'
@@ -113,14 +113,14 @@ export default function DailyPlan() {
   const [q, setQ] = useState('')
   const [fTime, setFTime] = useState('')
   const [fType, setFType] = useState<'' | TripType>('')
-  const [fBus, setFBus] = useState('')
+  const [fBus, setFBus] = useState<string[]>([]) // several buses at once
   const [fRoute, setFRoute] = useState('')
   const [fDriver, setFDriver] = useState('')
-  const filtering = !!(q.trim() || fTime || fType || fBus || fRoute || fDriver)
-  function clearFilters() { setQ(''); setFTime(''); setFType(''); setFBus(''); setFRoute(''); setFDriver('') }
+  const filtering = !!(q.trim() || fTime || fType || fBus.length || fRoute || fDriver)
+  function clearFilters() { setQ(''); setFTime(''); setFType(''); setFBus([]); setFRoute(''); setFDriver('') }
 
   const timeOpts = withSelected(uniqSorted(trips.map((t) => t.departure_time).filter(Boolean)), fTime)
-  const busOpts = withSelected(uniqSorted(trips.map((t) => t.fleet_no).filter(Boolean)), fBus)
+  const busOpts = uniqSorted([...trips.map((t) => t.fleet_no).filter(Boolean), ...fBus])
   const routeOpts = withSelected(uniqSorted(trips.map(routeOf)), fRoute)
   const driverOpts = withSelected(uniqSorted(trips.map((t) => t.driver_name).filter(Boolean)), fDriver)
   const hasNoTime = trips.some((t) => !t.departure_time)
@@ -150,7 +150,7 @@ export default function DailyPlan() {
     return trips.filter((t) => {
       if (fTime && (fTime === NONE ? !!t.departure_time : t.departure_time !== fTime)) return false
       if (fType && t.trip_type !== fType) return false
-      if (fBus && t.fleet_no !== fBus) return false
+      if (fBus.length && !fBus.includes(t.fleet_no)) return false
       if (fRoute && routeOf(t) !== fRoute) return false
       if (fDriver && (fDriver === NONE ? !!t.driver_name : t.driver_name !== fDriver)) return false
       if (words.length) {
@@ -176,7 +176,26 @@ export default function DailyPlan() {
     ].filter(Boolean).join(' · ') || (all.length ? 'check the highlighted trips' : '')
   })()
   // Group the (time-sorted) list by time of day.
-  const groups = (['morning', 'afternoon', 'evening', 'none'] as PeriodKey[]).map((k) => ({ key: k, items: shown.filter((t) => periodOf(t.departure_time) === k) })).filter((g) => g.items.length)
+  // Sort by any column. Time (earliest first) keeps the Morning / Afternoon / Evening groups.
+  type SortKey = 'time' | 'type' | 'bus' | 'route' | 'driver'
+  const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: 'time', dir: 1 })
+  const sortBy = (key: SortKey) => setSort((s) => (s.key === key ? { key, dir: s.dir === 1 ? -1 : 1 } : { key, dir: 1 }))
+  const sortVal: Record<SortKey, (t: DailyPlanTrip) => string> = {
+    time: (t) => t.departure_time || '99:99', type: (t) => TRIP_LABEL[t.trip_type], bus: (t) => t.fleet_no,
+    route: (t) => routeOf(t), driver: (t) => t.driver_name || '\uffff',
+  }
+  const sorted = [...shown].sort((a, b) => sort.dir * (sortVal[sort.key](a).localeCompare(sortVal[sort.key](b), undefined, { numeric: true }) || (a.departure_time || '99').localeCompare(b.departure_time || '99')))
+  const grouped = sort.key === 'time' && sort.dir === 1
+  const groups: { key: PeriodKey | 'all'; items: DailyPlanTrip[] }[] = grouped
+    ? (['morning', 'afternoon', 'evening', 'none'] as PeriodKey[]).map((k) => ({ key: k, items: sorted.filter((t) => periodOf(t.departure_time) === k) })).filter((g) => g.items.length)
+    : [{ key: 'all', items: sorted }]
+  const sortTh = (key: SortKey, label: string) => (
+    <th className="px-4 py-2.5 font-medium" aria-sort={sort.key === key ? (sort.dir === 1 ? 'ascending' : 'descending') : 'none'}>
+      <button onClick={() => sortBy(key)} className={clsx('inline-flex items-center gap-1 hover:text-white', sort.key === key ? 'text-white' : 'text-white/75')}>
+        {label}{sort.key === key && (sort.dir === 1 ? <ArrowUp size={12} /> : <ArrowDown size={12} />)}
+      </button>
+    </th>
+  )
   // The planning sheet folds away once the day has trips, so the plan itself is in view.
   const sheetHasWork = rows.some((r) => !isBlankRow(r))
   const sheetShown = sheetOpen ?? (trips.length === 0 || sheetHasWork)
@@ -392,19 +411,21 @@ export default function DailyPlan() {
             <div className="flex flex-wrap items-center gap-2">
               <SearchBox value={q} onChange={setQ} placeholder="Search bus, reg, place, driver, time…" className="sm:max-w-xs" />
               <Segmented options={[['', 'All types'], ['pickup', 'Pickups'], ['knockoff', 'Knock-offs']] as const} value={fType} onChange={setFType} />
-              <button onClick={() => setMoreFilters((m) => !m)} className={clsx('rounded-lg border px-3 py-2 text-xs font-semibold md:hidden', moreFilters || fTime || fBus || fRoute || fDriver ? 'border-navy bg-navy text-white' : 'border-black/15 bg-white text-navy')}>
-                Filters{[fTime, fBus, fRoute, fDriver].filter(Boolean).length ? ` · ${[fTime, fBus, fRoute, fDriver].filter(Boolean).length}` : ''}
+              <button onClick={() => setMoreFilters((m) => !m)} className={clsx('rounded-lg border px-3 py-2 text-xs font-semibold md:hidden', moreFilters || fTime || fBus.length || fRoute || fDriver ? 'border-navy bg-navy text-white' : 'border-black/15 bg-white text-navy')}>
+                Filters{[fTime, fBus.length, fRoute, fDriver].filter(Boolean).length ? ` · ${[fTime, fBus.length, fRoute, fDriver].filter(Boolean).length}` : ''}
               </button>
+              <select value={`${sort.key}:${sort.dir}`} onChange={(e) => { const [k, d] = e.target.value.split(':'); setSort({ key: k as SortKey, dir: Number(d) as 1 | -1 }) }} className={clsx(filterCls, 'md:hidden')} aria-label="Sort trips">
+                <option value="time:1">Sort: time (earliest)</option><option value="time:-1">Sort: time (latest)</option>
+                <option value="bus:1">Sort: bus</option><option value="route:1">Sort: route</option>
+                <option value="driver:1">Sort: driver</option><option value="type:1">Sort: type</option>
+              </select>
               <div className={clsx(moreFilters ? 'grid w-full grid-cols-2 gap-2 md:contents' : 'hidden md:contents')}>
               <select value={fTime} onChange={(e) => setFTime(e.target.value)} className={filterCls} aria-label="Filter by time">
                 <option value="">All times</option>
                 {timeOpts.map((v) => <option key={v} value={v}>{v}</option>)}
                 {hasNoTime && <option value={NONE}>No time set</option>}
               </select>
-              <select value={fBus} onChange={(e) => setFBus(e.target.value)} className={filterCls} aria-label="Filter by bus">
-                <option value="">All buses</option>
-                {busOpts.map((v) => <option key={v} value={v}>{v}</option>)}
-              </select>
+              <MultiSelect options={busOpts} value={fBus} onChange={setFBus} allLabel="All buses" noun={['bus', 'buses']} className="min-w-[140px] max-w-[220px]" />
               <select value={fRoute} onChange={(e) => setFRoute(e.target.value)} className={clsx(filterCls, 'max-w-[220px]')} aria-label="Filter by route">
                 <option value="">All routes</option>
                 {routeOpts.map((v) => <option key={v} value={v}>{v}</option>)}
@@ -435,14 +456,13 @@ export default function DailyPlan() {
               <table className="w-full text-left text-sm">
                 <thead className="bg-navy text-white">
                   <tr>
-                    <th className="px-4 py-2.5 font-medium">Time</th><th className="px-4 py-2.5 font-medium">Type</th>
-                    <th className="px-4 py-2.5 font-medium">Bus</th><th className="px-4 py-2.5 font-medium">Route</th>
-                    <th className="px-4 py-2.5 font-medium">Driver</th>{canPlan && <th className="px-4 py-2.5" />}
+                    {sortTh('time', 'Time')}{sortTh('type', 'Type')}{sortTh('bus', 'Bus')}{sortTh('route', 'Route')}{sortTh('driver', 'Driver')}
+                    {canPlan && <th className="px-4 py-2.5" />}
                   </tr>
                 </thead>
                 <tbody>
                   {groups.map((g) => [
-                    <PeriodRow key={g.key} period={g.key} count={g.items.length} colSpan={canPlan ? 6 : 5} />,
+                    g.key !== 'all' && <PeriodRow key={g.key} period={g.key} count={g.items.length} colSpan={canPlan ? 6 : 5} />,
                     ...g.items.map((t) => (
                       <tr key={t.id} className={clsx('border-t border-black/5', issues.has(t.id) && 'bg-status-warning/[0.06]', editing?.id === t.id && 'ring-2 ring-inset ring-brand')}>
                         <td className={clsx('px-4 py-2.5 font-display font-bold text-navy', issues.has(t.id) && 'border-l-2 border-status-warning')}>{t.departure_time || '—'}</td>
@@ -471,7 +491,7 @@ export default function DailyPlan() {
           <div className="space-y-4 md:hidden">
             {groups.map((g) => (
               <div key={g.key}>
-                <PeriodHeading period={g.key} count={g.items.length} />
+                {g.key !== 'all' && <PeriodHeading period={g.key} count={g.items.length} />}
                 <div className="space-y-2">
                   {g.items.map((t) => (
                     <div key={t.id} className={clsx('card p-3.5', issues.has(t.id) && 'border-l-4 border-l-status-warning')}>
