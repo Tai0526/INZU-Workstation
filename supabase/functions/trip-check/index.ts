@@ -25,10 +25,10 @@
 //           optional), CRON_SECRET (shared with daily-reminders)
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
-import { GeotabClient, devicesByFleet, gpsOf, opDayWindow, zonesOf } from '../_shared/geotab.ts'
+import { GeotabClient, allDevicesByFleet, gpsOf, opDayWindow, zonesOf } from '../_shared/geotab.ts'
 import {
-  buildScope, canonFleet, detectRuns, movementsOf, siteDate, siteHM, siteMinutes, verifyDay, visitsOf,
-  type Check, type DetectedRun, type LoggedRun, type PlanTrip, type Rule,
+  buildScope, canonFleet, detectRuns, movementsOf, shownName, siteDate, siteHM, siteMinutes, verifyDay, visitsOf,
+  type Check, type DetectedRun, type LoggedRun, type PlanTrip, type PlaceDef, type Rule,
 } from '../_shared/tripCheck.ts'
 
 const cors = {
@@ -68,7 +68,9 @@ Deno.serve(async (req: Request) => {
   const login = { user: Deno.env.get('GEOTAB_USER') ?? '', password: Deno.env.get('GEOTAB_PASSWORD') ?? '', database: Deno.env.get('GEOTAB_DATABASE') ?? '', server: Deno.env.get('GEOTAB_SERVER') }
   if (!login.user || !login.password || !login.database) return json({ error: 'The Geotab login is not set (GEOTAB_USER, GEOTAB_PASSWORD, GEOTAB_DATABASE secrets).' }, 500)
 
-  const body = await req.json().catch(() => ({})) as { date?: string; branch?: string }
+  const body = await req.json().catch(() => ({})) as { date?: string; branch?: string; dry?: boolean }
+  // dry: work everything out and report it, but write nothing (for checking new rules).
+  const dry = body.dry === true
   const nowIso = new Date().toISOString()
   const today = siteDate(nowIso, OFFSET)
   const yesterday = siteDate(new Date(Date.now() - 86400_000).toISOString(), OFFSET)
@@ -83,17 +85,21 @@ Deno.serve(async (req: Request) => {
   try {
     const geotab = new GeotabClient(login)
     await geotab.authenticate()
-    const [devices, zones] = await Promise.all([devicesByFleet(geotab), zonesOf(geotab)])
+    const [devices, zones] = await Promise.all([allDevicesByFleet(geotab), zonesOf(geotab)])
     const summary: Row[] = []
 
     for (const branch of branches) {
-      const [places, areas, vehicles] = await Promise.all([
+      const [places, areas, vehicles, excludedQ] = await Promise.all([
         db.from('geo_places').select('*').eq('branch', branch),
         db.from('geo_areas').select('*').eq('branch', branch),
         db.from('vehicles').select('fleet_no, reg_plate, capacity, status, type').eq('branch', branch),
+        db.from('geo_excluded_vehicles').select('fleet_no').eq('branch', branch),
       ])
+      // Buses geotab-lab leaves out: other contracts (OMEGA, Solwezi), written off, dead trackers.
+      const excluded = new Set(((excludedQ.data ?? []) as Row[]).map((r) => canonFleet(r.fleet_no)))
+      const placeDefs = (places.data ?? []) as PlaceDef[]
       const rules = (ruleRows ?? []).filter((r: Row) => r.branch === branch) as Rule[]
-      const scope = buildScope((places.data ?? []) as never, zones, (areas.data ?? []) as never)
+      const scope = buildScope((places.data ?? []) as PlaceDef[], zones, (areas.data ?? []) as never)
       const vehByFleet = new Map<string, Row>(((vehicles.data ?? []) as Row[]).map((v) => [canonFleet(v.fleet_no), v]))
       // The older, app_config link list (allocation id → plan trip id).
       const { data: linkRow } = await db.from('app_config').select('value').eq('key', 'alloc_plan_links').maybeSingle()
@@ -122,20 +128,26 @@ Deno.serve(async (req: Request) => {
         const fleets = new Set<string>()
         for (const t of [...plan, ...logged]) if (t.fleet_no) fleets.add(canonFleet(t.fleet_no))
         for (const [f, v] of vehByFleet) if ((v.type ?? 'bus') === 'bus' && v.status !== 'disposed') fleets.add(f)
+        for (const f of excluded) fleets.delete(f)
 
         const reporting = new Set<string>()
         const detected: DetectedRun[] = []
         const todo = [...fleets].filter((f) => devices.has(f))
         for (let i = 0; i < todo.length; i += 5) { // five buses at a time
           await Promise.all(todo.slice(i, i + 5).map(async (f) => {
-            const pts = await gpsOf(geotab, devices.get(f)!.id, win.fromIso, toIso)
+            // Usually one tracker; with a live and a retired one, keep whichever reported more.
+            let pts: Awaited<ReturnType<typeof gpsOf>> = []
+            for (const dev of devices.get(f)!) {
+              const got = await gpsOf(geotab, dev.id, win.fromIso, toIso)
+              if (got.length > pts.length) pts = got
+            }
             if (pts.length > 1) reporting.add(f)
             const name = vehByFleet.get(f)?.fleet_no ?? f
-            detected.push(...detectRuns(movementsOf(name, visitsOf(pts, scope)), rules, OFFSET))
+            detected.push(...detectRuns(movementsOf(name, visitsOf(pts, scope, 10, name)), rules, OFFSET))
           }))
         }
 
-        const checks = verifyDay({ date, nowIso, plan, logged, detected, reporting, utcOffset: OFFSET, rules })
+        const checks = verifyDay({ date, nowIso, plan, logged, detected, reporting, utcOffset: OFFSET, rules, places: placeDefs })
 
         // ── Auto-log runs nobody logged within 3 hours ───────────────────
         //  • planned, its own bus ran it            → logged against the plan
@@ -145,7 +157,7 @@ Deno.serve(async (req: Request) => {
         // person removed is never added again (its check row remembers it).
         let autoLogged = 0
         for (const c of checks) {
-          if (!c.detected || !c.due) continue
+          if (!c.detected || !c.due || dry) continue
           const planned = c.kind === 'plan' && (c.status === 'ran_not_logged' || c.status === 'other_bus')
           const unplanned = c.kind === 'geotab' && c.status === 'unplanned_run'
           if (!planned && !unplanned) continue
@@ -161,7 +173,8 @@ Deno.serve(async (req: Request) => {
           const busName = c.status === 'other_bus' || !p ? d.fleet : p.fleet_no
           const veh = vehByFleet.get(canonFleet(busName))
           const time = siteHM(d.depart, OFFSET)
-          const seen = `left ${d.from} ${time}, reached ${d.to} ${siteHM(d.arrive, OFFSET)}`
+          const fromName = shownName(d.from, placeDefs), toName = shownName(d.to, placeDefs)
+          const seen = `left ${fromName} ${time}, reached ${toName} ${siteHM(d.arrive, OFFSET)}`
           const id = p ? `AL-auto-${p.id}` : `AL-auto-${date}-${canonFleet(d.fleet)}-${time.replace(':', '')}`
           const notes = p
             ? (c.status === 'other_bus'
@@ -172,7 +185,7 @@ Deno.serve(async (req: Request) => {
             id, branch, date, trip_type: p?.trip_type ?? d.trip_type,
             driver_name: p && c.status !== 'other_bus' ? p.driver_name ?? '' : '',
             fleet_no: veh?.fleet_no ?? busName, reg_no: veh?.reg_plate || (p && c.status !== 'other_bus' ? p.reg_no : '') || '',
-            route_id: '', location: p ? `${p.from_location} → ${p.to_location}` : `${d.from} → ${d.to}`, departure_time: time,
+            route_id: '', location: p ? `${p.from_location} → ${p.to_location}` : `${fromName} → ${toName}`, departure_time: time,
             passengers: veh?.capacity ?? null, planned_km: 0, plan_trip_id: p?.id ?? null, source: 'auto', notes,
             created_by: SYSTEM, created_at: nowIso, updated_by: SYSTEM, updated_at: nowIso,
           }, { onConflict: 'id', ignoreDuplicates: true })
@@ -193,7 +206,7 @@ Deno.serve(async (req: Request) => {
             updated_by: keepDismissed ? old!.updated_by : SYSTEM, updated_at: keepDismissed ? old!.updated_at : nowIso,
           }
         })
-        if (rows.length) {
+        if (rows.length && !dry) {
           const { error } = await db.from('geo_trip_checks').upsert(rows, { onConflict: 'id' })
           if (error) throw new Error(`Saving checks: ${error.message}`)
         }
@@ -201,11 +214,18 @@ Deno.serve(async (req: Request) => {
         // memory that stops a removed auto-logged run being added back.
         const stale = [...prev.values()].filter((o) => !rows.some((r) => r.id === o.id)
           && !(o.kind === 'geotab' && (o.status === 'auto_logged' || o.status === 'dismissed'))).map((o) => o.id as string)
-        if (stale.length) await db.from('geo_trip_checks').delete().in('id', stale)
+        if (stale.length && !dry) await db.from('geo_trip_checks').delete().in('id', stale)
 
         const tally: Record<string, number> = {}
         for (const r of rows) tally[r.status] = (tally[r.status] ?? 0) + 1
-        summary.push({ branch, date, buses: todo.length, reporting: reporting.size, runs: detected.length, autoLogged, tally })
+        summary.push({
+          branch, date, buses: todo.length, reporting: reporting.size, runs: detected.length, autoLogged, tally,
+          ...(dry ? {
+            dry: true,
+            detected: detected.map((d) => `${siteHM(d.depart, OFFSET)} ${d.fleet} ${d.trip_type} ${d.from} → ${d.to} [${d.rule_name}]`).sort(),
+            plan: rows.filter((r) => r.kind === 'plan').map((r) => `${r.planned_time} ${r.fleet_no} ${r.trip_type} ${r.route}: ${r.status}`).sort(),
+          } : {}),
+        })
       }
     }
     return json({ ok: true, checked_at: nowIso, geotab_calls: geotab.calls, summary })

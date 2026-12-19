@@ -183,3 +183,31 @@ test('a trip no rule can detect is "no rule yet", never "not run"', () => {
   assert.equal(out.Q3.status, 'not_run')
   assert.equal(out.P3.status, 'logged_not_seen') // in the window: still judged
 })
+
+test('a place that only counts for one bus is road for every other bus (geotab-lab endpointFor)', () => {
+  const HOUSING = { lat: -12.28, lng: 25.34 } // on the road between Kisasa and the gate
+  const zs = [...zones, box('Housing Bus - Pick Up Point', HOUSING.lat, HOUSING.lng, 0.005)]
+  const ps: PlaceDef[] = [...places, { place: 'Kalumbila Housing', kind: 'residential', zones: ['Housing Bus - Pick Up Point'], only_for: ['INZ139'] }]
+  const sc = buildScope(ps, zs, areas)
+  // Gate → (through Housing) → Kisasa, one point a minute.
+  const pts: GpsPt[] = []
+  const t0 = Date.parse(at('06:30'))
+  const path = [GATE, GATE, GATE, HOUSING, HOUSING, KISASA, KISASA]
+  path.forEach((p, i) => pts.push({ dateTime: new Date(t0 + i * 10 * 60000).toISOString(), latitude: p.lat, longitude: p.lng, speed: 10 }))
+  const other = movementsOf('INZ 226', visitsOf(pts, sc, 10, 'INZ 226')).map((m) => `${m.from}>${m.to}`)
+  const own = movementsOf('INZ 139', visitsOf(pts, sc, 10, 'INZ 139')).map((m) => `${m.from}>${m.to}`)
+  assert.deepEqual(other, ['Main Mine Gate>Kisasa'])
+  assert.deepEqual(own, ['Main Mine Gate>Kalumbila Housing', 'Kalumbila Housing>Kisasa'])
+})
+
+test('a Workstation name like "Musele Junction (Kisasa)" matches a run Geotab saw to Kisasa', () => {
+  const ps: PlaceDef[] = [...places.map((p) => (p.place === 'Kisasa' ? { ...p, aliases: ['Kisasa', 'Musele Junction (Kisasa)'] } : p))]
+  const pl: PlanTrip[] = [{ id: 'M1', fleet_no: 'INZ 226', trip_type: 'knockoff', from_location: 'Main Mine Gate', to_location: 'Musele Junction (Kisasa)', departure_time: '06:40' }]
+  const lg: LoggedRun[] = [{ id: 'B1', fleet_no: 'INZ 226', trip_type: 'knockoff', location: 'Main Mine Gate → Musele Junction (Kisasa)', departure_time: '06:45', plan_trip_id: 'M1' }]
+  const out = verifyDay({ date: '2026-12-21', nowIso: at('12:00'), plan: pl, logged: lg, detected, reporting, rules, places: ps })
+  assert.equal(out.find((c) => c.plan_trip_id === 'M1')!.status, 'confirmed')
+  // A place no rule serves is "no rule yet", even inside the window.
+  const nsh: PlanTrip[] = [{ id: 'N1', fleet_no: 'INZ 131', trip_type: 'knockoff', from_location: 'Main Mine Gate', to_location: 'Nshinengeni', departure_time: '07:00' }]
+  const out2 = verifyDay({ date: '2026-12-21', nowIso: at('23:00'), plan: nsh, logged: [], detected, reporting, rules, places: ps })
+  assert.equal(out2[0].status, 'no_rule')
+})

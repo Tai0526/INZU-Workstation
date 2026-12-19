@@ -14,7 +14,9 @@ import type { TripType } from '@/lib/operations/types'
 type Audit = { created_by: string; created_at: string; updated_by: string; updated_at: string }
 
 export type PlaceKind = 'residential' | 'work' | 'depot'
-export interface GeoPlace extends Audit { id: string; branch: BranchCode; place: string; kind: PlaceKind; zones: string[]; drop_off_zones: string[]; pick_up_zones: string[]; notes: string }
+export interface GeoPlace extends Audit { id: string; branch: BranchCode; place: string; kind: PlaceKind; zones: string[]; drop_off_zones: string[]; pick_up_zones: string[]; notes: string
+  /** Workstation names for the place; only_for / not_for: buses it counts for / is ignored for (migration 0012). */
+  aliases?: string[]; only_for?: string[]; not_for?: string[] }
 export interface GeoArea extends Audit { id: string; branch: BranchCode; name: string; points: { lat: number; lng: number }[]; lat: number | null; lng: number | null; radius: number | null; notes: string }
 export interface TripRule extends Audit {
   id: string; branch: BranchCode; name: string; trip_type: TripType

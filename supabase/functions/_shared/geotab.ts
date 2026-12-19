@@ -70,6 +70,22 @@ export async function devicesByFleet(client: GeotabClient): Promise<Map<string, 
   return pick
 }
 
+/**
+ * Every tracker per bus. A bus can have a live and a retired device under the same
+ * name (INZ224, INZ226 — geotab-lab FINDINGS), and serial numbers don't always say
+ * which is dead, so the caller tries each and keeps the one that reports.
+ */
+export async function allDevicesByFleet(client: GeotabClient): Promise<Map<string, Device[]>> {
+  const devices = await client.get<Device>('Device', { resultsLimit: 5000 })
+  const out = new Map<string, Device[]>()
+  for (const d of devices) {
+    const f = canonFleet(d.name)
+    if (!/^INZ\d+$/.test(f)) continue
+    out.set(f, [...(out.get(f) ?? []), d])
+  }
+  return out
+}
+
 export async function zonesOf(client: GeotabClient): Promise<GeotabZone[]> {
   const z = await client.get<{ name: string; points?: { x: number; y: number }[] }>('Zone', { resultsLimit: 5000 })
   return z.filter((x) => (x.points?.length ?? 0) > 2).map((x) => ({ name: x.name, points: x.points! }))

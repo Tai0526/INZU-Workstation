@@ -20,7 +20,15 @@ export interface GeotabZone { name: string; points: Pt[] }
 /** One of our own surveyed areas (geo_areas): a polygon, or a circle in metres. */
 export interface Area { name: string; points?: { lat: number; lng: number }[]; lat?: number | null; lng?: number | null; radius?: number | null }
 /** A Workstation place and the zones/areas that mean it (geo_places). */
-export interface PlaceDef { place: string; kind: string; zones: string[]; drop_off_zones?: string[]; pick_up_zones?: string[] }
+export interface PlaceDef {
+  place: string; kind: string; zones: string[]; drop_off_zones?: string[]; pick_up_zones?: string[]
+  /** The Workstation location names that mean this place ("Musele Junction (Kisasa)" → Kisasa). The first is shown on logged runs. */
+  aliases?: string[]
+  /** geotab-lab endpointFor: the place only counts for these buses; for any other it is a point on the road and is ignored. */
+  only_for?: string[]
+  /** geotab-lab projects: the place is ignored for these buses (e.g. Enterprise buses drive through Pineapple). */
+  not_for?: string[]
+}
 export type TripType = 'pickup' | 'knockoff'
 /** A business rule (geo_trip_rules). */
 export interface Rule {
@@ -92,6 +100,16 @@ export interface Scope {
   map: Map<string, string> // zone/area name → place
   areas: Area[]            // our surveyed areas that belong to a place (checked first)
   watched: GeotabZone[]    // Geotab zones that belong to a place, SMALLEST first
+  only: Map<string, Set<string>> // place → the only buses (canonFleet) it counts for
+  not: Map<string, Set<string>>  // place → buses it never counts for
+}
+/** Does this place count for this bus? */
+export const placeCountsFor = (scope: Scope, place: string, fleet: string) => {
+  if (!fleet) return true
+  const f = canonFleet(fleet)
+  const only = scope.only.get(place)
+  if (only && only.size && !only.has(f)) return false
+  return !scope.not.get(place)?.has(f)
 }
 
 /**
@@ -107,7 +125,12 @@ export function buildScope(places: PlaceDef[], zones: GeotabZone[], areas: Area[
     return (Math.max(...la) - Math.min(...la)) * (Math.max(...lo) - Math.min(...lo))
   }
   const watched = zones.filter((z) => map.has(z.name) && (z.points?.length ?? 0) > 2).sort((a, b) => size(a.points) - size(b.points))
-  return { map, areas: areas.filter((a) => map.has(a.name)), watched }
+  const only = new Map<string, Set<string>>(), not = new Map<string, Set<string>>()
+  for (const p of places) {
+    if (p.only_for?.length) only.set(p.place, new Set(p.only_for.map(canonFleet)))
+    if (p.not_for?.length) not.set(p.place, new Set(p.not_for.map(canonFleet)))
+  }
+  return { map, areas: areas.filter((a) => map.has(a.name)), watched, only, not }
 }
 
 /** The place, and the precise area within it, that a point falls in. */
@@ -122,12 +145,14 @@ export function placeAt(p: Pt, scope: Scope): { place: string; area: string } | 
 }
 
 // ── Track → visits → movements (from geotab-lab src/rules.ts) ───────────────
-export function visitsOf(points: GpsPt[], scope: Scope, mergeGapMinutes = 10): Visit[] {
+export function visitsOf(points: GpsPt[], scope: Scope, mergeGapMinutes = 10, fleet = ''): Visit[] {
   const raw: Visit[] = []
   let cur: Visit | null = null
   const sorted = [...points].sort((a, b) => a.dateTime.localeCompare(b.dateTime))
   for (const pt of sorted) {
-    const hit = placeAt({ x: pt.longitude, y: pt.latitude }, scope)
+    const at = placeAt({ x: pt.longitude, y: pt.latitude }, scope)
+    // A place that doesn't count for this bus is just road (geotab-lab endpointFor / projects).
+    const hit = at && placeCountsFor(scope, at.place, fleet) ? at : null
     if (hit && cur && cur.place === hit.place) {
       cur.leave = pt.dateTime
       if (!cur.areas.includes(hit.area)) cur.areas.push(hit.area)
@@ -219,7 +244,19 @@ export interface VerifyInput {
   /** The rules used to find runs. When given, a trip no active rule could detect
    *  (wrong type, or outside every rule's time window) is 'no_rule', not 'not_run'. */
   rules?: Rule[]
+  /** Places with their Workstation names, so "Musele Junction (Kisasa)" in the plan matches a run to Kisasa. */
+  places?: PlaceDef[]
 }
+
+/** lowercase Workstation location or place name → the place names (lowercase) it can mean. */
+export function aliasMap(places: PlaceDef[] = []): Map<string, Set<string>> {
+  const m = new Map<string, Set<string>>()
+  const add = (k: string, v: string) => { const key = k.trim().toLowerCase(); if (!key) return; const s = m.get(key) ?? new Set<string>(); s.add(v.trim().toLowerCase()); m.set(key, s) }
+  for (const p of places) { add(p.place, p.place); for (const a of p.aliases ?? []) add(a, p.place) }
+  return m
+}
+/** The Workstation name to show for a place (its first alias), e.g. "Enterprise Mine" → "Enterprise". */
+export const shownName = (place: string, places: PlaceDef[] = []) => places.find((p) => p.place === place)?.aliases?.[0] || place
 
 /** Which township a trip serves: where a pickup starts, where a knock-off ends. */
 const townOf = (type: TripType | '', from: string, to: string) => (type === 'pickup' ? from : to).trim().toLowerCase()
@@ -234,6 +271,10 @@ export function verifyDay(input: VerifyInput): Check[] {
   const nowMin = siteDate(input.nowIso, off) > date ? Infinity : siteDate(input.nowIso, off) < date ? -Infinity : siteMinutes(input.nowIso, off)
   const runs = detected.filter((r) => siteDate(r.depart, off) === date).map((r) => ({ r, min: siteMinutes(r.depart, off), claimed: false }))
   const out: Check[] = []
+  const aliases = aliasMap(input.places)
+  const meaning = (town: string) => aliases.get(town) ?? new Set([town])
+  /** A plan/log town (Workstation name) and a detected town (place name) are the same place. */
+  const sameTown = (planTown: string, detTown: string) => !planTown || meaning(planTown).has(detTown)
   // Could any active rule have detected this trip? (type matches, time inside a window ± tolerance)
   const inWin = (m: number, from: string, to: string) => {
     const a = toMin(from) - tol, b = toMin(to) + tol
@@ -242,7 +283,9 @@ export function verifyDay(input: VerifyInput): Check[] {
       ? x >= a && x < b || x + 1440 >= a && x + 1440 < b || x - 1440 >= a && x - 1440 < b
       : x >= a || x < b // wraps midnight
   }
-  const checkable = (type: string, hm: string) => !input.rules || input.rules.some((r) => r.active && r.trip_type === type && (!hm || inWin(toMin(hm), r.window_from, r.window_to)))
+  const checkable = (type: string, hm: string, town = '') => !input.rules || input.rules.some((r) => r.active && r.trip_type === type
+    && (!hm || inWin(toMin(hm), r.window_from, r.window_to))
+    && (!town || !input.places || [...meaning(town)].some((t) => (type === 'pickup' ? [r.from_place] : r.to_places).some((x) => x.toLowerCase() === t))))
 
   const nearest = (pred: (x: typeof runs[number]) => boolean, at: number, within = tol) =>
     runs.filter((x) => !x.claimed && pred(x) && Math.abs(x.min - at) <= within).sort((a, b) => Math.abs(a.min - at) - Math.abs(b.min - at))[0]
@@ -259,7 +302,7 @@ export function verifyDay(input: VerifyInput): Check[] {
     const at = toMin(p.departure_time)
     const town = townOf(p.trip_type, p.from_location, p.to_location)
     const bus = canonFleet(loggedFor.get(p.id)?.fleet_no || p.fleet_no)
-    const hit = nearest((x) => canonFleet(x.r.fleet) === bus && x.r.trip_type === p.trip_type && townOf(x.r.trip_type, x.r.from, x.r.to) === town, at)
+    const hit = nearest((x) => canonFleet(x.r.fleet) === bus && x.r.trip_type === p.trip_type && sameTown(town, townOf(x.r.trip_type, x.r.from, x.r.to)), at)
     if (hit) hit.claimed = true
     own.set(p.id, hit)
   }
@@ -272,7 +315,7 @@ export function verifyDay(input: VerifyInput): Check[] {
     if (own.get(p.id) || loggedFor.has(p.id) || !reporting.has(canonFleet(p.fleet_no))) continue
     const at = toMin(p.departure_time)
     const town = townOf(p.trip_type, p.from_location, p.to_location)
-    const hit = nearest((x) => x.r.trip_type === p.trip_type && townOf(x.r.trip_type, x.r.from, x.r.to) === town, at, swapTol)
+    const hit = nearest((x) => x.r.trip_type === p.trip_type && sameTown(town, townOf(x.r.trip_type, x.r.from, x.r.to)), at, swapTol)
     if (hit) { hit.claimed = true; swap.set(p.id, hit) }
   }
 
@@ -292,7 +335,7 @@ export function verifyDay(input: VerifyInput): Check[] {
     } else if (other) {
       status = 'other_bus'
       note = `${other.r.fleet} ran it instead (${seen(other)})`
-    } else if (!checkable(p.trip_type, p.departure_time)) {
+    } else if (!checkable(p.trip_type, p.departure_time, townOf(p.trip_type, p.from_location, p.to_location))) {
       status = 'no_rule'
       note = `no Geotab rule covers ${p.trip_type === 'pickup' ? 'pickups' : 'knock-offs'} at ${p.departure_time || 'this time'} yet`
     } else if (log) {
@@ -319,14 +362,14 @@ export function verifyDay(input: VerifyInput): Check[] {
     const [from, to] = splitRoute(l.location)
     const town = townOf(l.trip_type, from ?? '', to ?? '')
     const at = toMin(l.departure_time)
-    const hit = nearest((x) => canonFleet(x.r.fleet) === canonFleet(l.fleet_no) && x.r.trip_type === l.trip_type && (!town || townOf(x.r.trip_type, x.r.from, x.r.to) === town), at)
+    const hit = nearest((x) => canonFleet(x.r.fleet) === canonFleet(l.fleet_no) && x.r.trip_type === l.trip_type && sameTown(town, townOf(x.r.trip_type, x.r.from, x.r.to)), at)
     if (hit) hit.claimed = true
     const silent = !reporting.has(canonFleet(l.fleet_no))
     out.push({
       id: `${date}|logged|${l.id}`, kind: 'logged', plan_trip_id: '', allocation_id: l.id,
       fleet_no: l.fleet_no, trip_type: l.trip_type, planned_time: l.departure_time, route: l.location,
-      status: hit ? (l.auto ? 'auto_logged' : 'confirmed') : !checkable(l.trip_type, l.departure_time) ? 'no_rule' : silent ? 'no_tracker' : 'logged_not_seen', detected: hit ? hit.r : null, rule_id: hit?.r.rule_id ?? '', due: true,
-      note: hit ? `left ${hit.r.from} ${siteHM(hit.r.depart, off)}, reached ${hit.r.to} ${siteHM(hit.r.arrive, off)} (unplanned run)` : !checkable(l.trip_type, l.departure_time) ? 'no Geotab rule covers this trip yet' : silent ? `${l.fleet_no} sent no GPS` : 'logged, but Geotab saw no matching run',
+      status: hit ? (l.auto ? 'auto_logged' : 'confirmed') : !checkable(l.trip_type, l.departure_time, town) ? 'no_rule' : silent ? 'no_tracker' : 'logged_not_seen', detected: hit ? hit.r : null, rule_id: hit?.r.rule_id ?? '', due: true,
+      note: hit ? `left ${hit.r.from} ${siteHM(hit.r.depart, off)}, reached ${hit.r.to} ${siteHM(hit.r.arrive, off)} (unplanned run)` : !checkable(l.trip_type, l.departure_time, town) ? 'no Geotab rule covers this trip yet' : silent ? `${l.fleet_no} sent no GPS` : 'logged, but Geotab saw no matching run',
     })
   }
 
