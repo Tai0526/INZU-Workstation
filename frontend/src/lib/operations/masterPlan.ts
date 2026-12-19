@@ -2,7 +2,7 @@ import { useSyncExternalStore } from 'react'
 import { getActor } from '@/lib/audit/actor'
 import type { BranchCode } from '@/lib/roles'
 import { createSyncConfig } from '@/lib/supabase/syncTable'
-import { DEFAULT_TO_LOCATION, type DailyPlanInput, type DailyPlanTrip, type TripType } from './types'
+import { DEFAULT_TO_LOCATION, type DailyPlanTrip, type TripType } from './types'
 
 /**
  * Master Plan — the standing, repeating set of trips a branch runs. The Daily
@@ -101,13 +101,50 @@ export const masterPlanStore = {
 
 export const useMasterPlan = () => useSyncExternalStore(cfg.subscribe, cfg.get, cfg.get)
 
-/** Daily Plan rows for `date` from the master plan, skipping runs the day already has. */
-export function masterTripsToLoad(branch: BranchCode, date: string, existing: DailyPlanTrip[]): DailyPlanInput[] {
-  const have = new Set(existing.map(tripKey))
-  return masterPlanStore.forDate(branch, date)
-    .filter((t) => !have.has(tripKey(t)))
-    .map((t) => ({
-      branch, date, trip_type: t.trip_type, driver_name: t.driver_name, fleet_no: t.fleet_no, reg_no: t.reg_no,
-      from_location: t.from_location, to_location: t.to_location, departure_time: t.departure_time, notes: '',
-    }))
+// ── Daily Plan ↔ Master Plan ────────────────────────────────────────────
+
+/** Which Master Plan trip each saved Daily Plan trip came from, so a run that was
+ *  changed on the day (bus swap, new time) still counts as loaded. Kept in
+ *  app_config like the bus-run link (no migration); entries older than 45 days
+ *  are pruned on write so the row stays small. */
+type Link = { m: string; d: string } // master trip id, plan date
+const linkCfg = createSyncConfig<Record<string, Link>>({ key: 'op_plan_master_links', lsKey: 'inzu_op_plan_master_links', default: {} })
+export const useMasterLinks = () => useSyncExternalStore(linkCfg.subscribe, linkCfg.get, linkCfg.get)
+export function linkToMaster(pairs: { tripId: string; masterId: string; date: string }[]) {
+  if (!pairs.length) return
+  const cutoff = new Date(Date.now() - 45 * 86_400_000).toISOString().slice(0, 10)
+  const next: Record<string, Link> = {}
+  for (const [k, v] of Object.entries(linkCfg.get())) if (v.d >= cutoff) next[k] = v
+  for (const p of pairs) next[p.tripId] = { m: p.masterId, d: p.date }
+  linkCfg.set(next)
+}
+
+/** Master trips for `date` that aren't in the day yet — not saved (linked or an identical run) and not already on the sheet. */
+export function masterTripsToLoad(branch: BranchCode, date: string, saved: DailyPlanTrip[], onSheet: { masterId?: string }[] = []): MasterTrip[] {
+  const links = linkCfg.get()
+  const usedIds = new Set([...saved.map((t) => links[t.id]?.m).filter(Boolean), ...onSheet.map((r) => r.masterId).filter(Boolean)])
+  const have = new Set(saved.map(tripKey))
+  return masterPlanStore.forDate(branch, date).filter((t) => !usedIds.has(t.id) && !have.has(tripKey(t)))
+}
+
+// ── Why a planned trip changed ──────────────────────────────────────────
+export const CHANGE_REASONS = ['Breakdown', 'Bus swap', 'Driver change', 'Time change', 'Route change', 'Correction', 'Other'] as const
+
+export interface TripCore { trip_type: TripType; fleet_no: string; from_location: string; to_location: string; departure_time: string; driver_name: string }
+
+/** Plain-English list of what differs between the planned trip and the edited one. */
+export function describeChange(before: TripCore, after: TripCore): string[] {
+  const out: string[] = []
+  const v = (s: string) => s.trim() || 'none'
+  if (before.fleet_no.trim() !== after.fleet_no.trim()) out.push(`Bus ${v(before.fleet_no)} → ${v(after.fleet_no)}`)
+  if (before.departure_time !== after.departure_time) out.push(`Time ${v(before.departure_time)} → ${v(after.departure_time)}`)
+  if (before.trip_type !== after.trip_type || before.from_location.trim() !== after.from_location.trim() || before.to_location.trim() !== after.to_location.trim())
+    out.push(`Route ${before.from_location} → ${before.to_location} changed to ${after.from_location} → ${after.to_location}`)
+  if (before.driver_name.trim() !== after.driver_name.trim()) out.push(`Driver ${v(before.driver_name)} → ${v(after.driver_name)}`)
+  return out
+}
+
+/** The text kept in the trip's notes: "Breakdown: Bus INZ 226 → INZ 300 — engine fault". */
+export function changeNote(reason: string, note: string, changes: string[]): string {
+  return `${reason}${changes.length ? `: ${changes.join('; ')}` : ''}${note.trim() ? ` — ${note.trim()}` : ''}`
 }
