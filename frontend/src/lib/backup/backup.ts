@@ -32,7 +32,7 @@ export const BACKUP_TABLES = [
   'fuel_issuances', 'fuel_receipts', 'fuel_generator',
   'mileage_trips', 'mileage_routes',
   'op_routes', 'op_allocations', 'op_mileage', 'op_daily_plan', 'op_weekly_assign',
-  'op_master_plan', 'op_plan_master_link',
+  'op_master_plan', 'op_master_plan_versions', 'op_plan_master_link',
   'geo_places', 'geo_areas', 'geo_trip_rules', 'geo_trip_checks',
   'safety_compliance', 'safety_training', 'safety_hazards', 'safety_cap', 'safety_loto', 'safety_tools',
   'petty_cash_requisitions', 'petty_cash_ledger',
