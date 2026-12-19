@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
-import { Plus, Pencil, Trash2, Download, FileText, ArrowRight, Bus, Clock, Check, MapPin, X, Search } from 'lucide-react'
+import { Link } from 'react-router-dom'
+import { Plus, Pencil, Trash2, Download, FileText, ArrowRight, Bus, Clock, Check, MapPin, X, Search, CalendarRange } from 'lucide-react'
 import clsx from 'clsx'
 import { useAuth } from '@/auth/AuthContext'
 import { ROLES, BRANCHES, type BranchCode } from '@/lib/roles'
@@ -12,6 +13,7 @@ import { useDailyPlan, dailyPlanStore } from '@/lib/operations/store'
 import { useLocations, locationsStore } from '@/lib/operations/locations'
 import { DEFAULT_TO_LOCATION, TRIP_LABEL, type DailyPlanInput, type DailyPlanTrip, type TripType } from '@/lib/operations/types'
 import { exportDailyPlan } from '@/lib/operations/excel'
+import { DAY_LONG, masterPlanStore, masterTripsToLoad, useMasterPlan, weekdayOf } from '@/lib/operations/masterPlan'
 import { downloadTablePdf, type PdfTable } from '@/lib/reports/pdfDoc'
 
 const GATE = DEFAULT_TO_LOCATION
@@ -66,6 +68,13 @@ export default function DailyPlan() {
     () => plan.filter((t) => t.branch === branch && t.date === date).sort((a, b) => (a.departure_time || '').localeCompare(b.departure_time || '')),
     [plan, branch, date],
   )
+
+  // Master Plan → prefill this day. Only runs the day doesn't have yet, so loading twice never duplicates.
+  useMasterPlan()
+  const masterForDay = masterPlanStore.forDate(branch, date)
+  const toLoad = masterTripsToLoad(branch, date, trips)
+  const weekdayName = DAY_LONG[weekdayOf(date)]
+  function loadMaster() { if (toLoad.length) dailyPlanStore.bulkAdd(toLoad) }
 
   // Find a trip: free-text search + Time / Type / Bus / Route / Driver filters.
   const [q, setQ] = useState('')
@@ -169,6 +178,25 @@ export default function DailyPlan() {
         {stat('Pickups', pickups.length)}
         {stat('Knock-offs', knockoffs.length)}
       </div>
+
+      {/* Master Plan prefill */}
+      {canPlan && (masterForDay.length === 0 ? (
+        <p className="flex items-center gap-1.5 text-xs text-status-neutral">
+          <CalendarRange size={13} /> No Master Plan trips run on {weekdayName}s.
+          <Link to="/operations/master-plan" className="font-medium text-brand hover:underline">Set up the Master Plan</Link> to prefill days like this.
+        </p>
+      ) : toLoad.length === 0 ? (
+        <p className="flex items-center gap-1.5 text-xs text-status-good"><Check size={13} /> All {masterForDay.length} Master Plan trips for {weekdayName} are in this day's plan.</p>
+      ) : (
+        <div className="flex flex-wrap items-center gap-3 rounded-xl border border-brand/30 bg-brand-tint px-4 py-3">
+          <CalendarRange size={18} className="shrink-0 text-brand" />
+          <div className="min-w-[200px] flex-1 text-sm text-navy">
+            <b>Master Plan has {masterForDay.length} trip{masterForDay.length === 1 ? '' : 's'} for {weekdayName}.</b>{' '}
+            {trips.length === 0 ? 'Load them, then change only what is different today.' : `${toLoad.length} ${toLoad.length === 1 ? 'is' : 'are'} not in this day's plan yet.`}
+          </div>
+          <Button onClick={loadMaster}><CalendarRange size={15} /> Load {toLoad.length} trip{toLoad.length === 1 ? '' : 's'}</Button>
+        </div>
+      ))}
 
       {/* Planner grid — desktop-first, fill a sheet of trips and save once */}
       {canPlan && (

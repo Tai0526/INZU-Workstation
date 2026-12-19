@@ -1,0 +1,250 @@
+import { useMemo, useState } from 'react'
+import { Link } from 'react-router-dom'
+import { Plus, Trash2, Check, Copy, Undo2, Search, X, ArrowRight, CalendarRange } from 'lucide-react'
+import clsx from 'clsx'
+import { useAuth } from '@/auth/AuthContext'
+import { BRANCHES } from '@/lib/roles'
+import { canEdit } from '@/lib/permissions'
+import Modal from '@/components/ui/Modal'
+import Button from '@/components/ui/Button'
+import { useVehicles } from '@/lib/fleet/store'
+import { useDrivers } from '@/lib/drivers/store'
+import { useDailyPlan } from '@/lib/operations/store'
+import { useLocations } from '@/lib/operations/locations'
+import { DEFAULT_TO_LOCATION, TRIP_LABEL, type TripType } from '@/lib/operations/types'
+import {
+  ALL_DAYS, DAY_SHORT, DAY_LONG, daysLabel, masterPlanStore, tripKey, useMasterPlan, weekdayOf, withGate, type MasterTripDraft,
+} from '@/lib/operations/masterPlan'
+
+const GATE = DEFAULT_TO_LOCATION
+const cellCls = 'w-full rounded-md border border-black/15 bg-white px-2 py-1.5 text-sm text-navy outline-none focus:border-brand'
+const iso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+
+// A row being edited; `k` is a stable React key (new rows have no id yet).
+type Row = MasterTripDraft & { k: string }
+let seq = 0
+const nextKey = () => `r${++seq}`
+const blankRow = (t: TripType): Row => withGate({ k: nextKey(), trip_type: t, fleet_no: '', reg_no: '', from_location: '', to_location: '', departure_time: '', driver_name: '', days: [...ALL_DAYS] }, t)
+const isBlank = (r: Row) => !r.fleet_no && !r.from_location.replace(GATE, '') && !r.to_location.replace(GATE, '') && !r.departure_time && !r.driver_name
+const isReady = (r: Row) => !!(r.fleet_no.trim() && r.from_location.trim() && r.to_location.trim() && r.days.length)
+const strip = (rows: Row[]) => JSON.stringify(rows.filter((r) => !isBlank(r)).map(({ k: _k, ...rest }) => rest))
+
+export default function MasterPlan() {
+  const { user } = useAuth()
+  const role = user!.role
+  const branch = user!.branch
+  const branchLabel = BRANCHES.find((b) => b.code === branch)!.short
+  const canPlan = canEdit(role, 'operations') || role === 'route_supervisor'
+
+  const vehicles = useVehicles().filter((v) => v.branch === branch && v.status === 'active')
+  const drivers = useDrivers().filter((d) => d.branch === branch)
+  const locationOptions = useLocations(branch)
+  useMasterPlan() // re-render when the saved plan changes (another user, another tab)
+  const saved = masterPlanStore.forBranch(branch)
+  const savedRows: Row[] = useMemo(() => saved.map((t) => ({ ...t, k: t.id })), [JSON.stringify(saved)]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Edit a draft and save once — the master plan is shared, so changes land together.
+  const [rows, setRows] = useState<Row[] | null>(null) // null = not editing, show saved
+  const [rowsBranch, setRowsBranch] = useState(branch)
+  if (rowsBranch !== branch) { setRowsBranch(branch); setRows(null) }
+  const draft = rows ?? savedRows
+  const dirty = rows !== null && strip(rows) !== strip(savedRows)
+  const [error, setError] = useState('')
+  const [copyOpen, setCopyOpen] = useState(false)
+  const [day, setDay] = useState<number | null>(null)
+  const [q, setQ] = useState('')
+
+  function edit(fn: (rs: Row[]) => Row[]) { setRows((rs) => fn(rs ?? savedRows)); setError('') }
+  const setRow = (k: string, patch: Partial<Row>) => edit((rs) => rs.map((r) => (r.k === k ? { ...r, ...patch } : r)))
+  const setType = (k: string, t: TripType) => edit((rs) => rs.map((r) => (r.k === k ? withGate(r, t) : r)))
+  function onFleet(k: string, v: string) { const veh = vehicles.find((x) => x.fleet_no === v); setRow(k, { fleet_no: v, reg_no: veh ? veh.reg_plate : '' }) }
+  function toggleDay(k: string, d: number) { edit((rs) => rs.map((r) => (r.k === k ? { ...r, days: r.days.includes(d) ? r.days.filter((x) => x !== d) : [...r.days, d] } : r))) }
+  const addRow = (t: TripType) => edit((rs) => [...rs, { ...blankRow(t), days: day === null ? [...ALL_DAYS] : [day] }])
+  const removeRow = (k: string) => edit((rs) => rs.filter((r) => r.k !== k))
+
+  function save() {
+    const kept = draft.filter((r) => !isBlank(r))
+    const bad = kept.filter((r) => !isReady(r))
+    if (bad.length) return setError(`${bad.length} row${bad.length === 1 ? ' is' : 's are'} missing a bus, a place or its days — fill ${bad.length === 1 ? 'it' : 'them'} in or remove ${bad.length === 1 ? 'it' : 'them'}.`)
+    masterPlanStore.saveBranch(branch, kept.map(({ k: _k, ...r }) => r))
+    setRows(null)
+    setError('')
+  }
+  function discard() { setRows(null); setError('') }
+
+  const perDay = (d: number) => draft.filter((r) => !isBlank(r) && r.days.includes(d)).length
+  const visible = draft.filter((r) => {
+    if (isBlank(r)) return true // keep new rows on screen while typing
+    if (day !== null && !r.days.includes(day)) return false
+    const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    if (!words.length) return true
+    const hay = [r.departure_time, TRIP_LABEL[r.trip_type], r.fleet_no, r.reg_no, r.from_location, r.to_location, r.driver_name].join(' ').toLowerCase()
+    return words.every((w) => hay.includes(w))
+  })
+  const total = draft.filter((r) => !isBlank(r)).length
+
+  const optsWith = (opts: string[], val: string) => (val && !opts.includes(val) ? [val, ...opts] : opts)
+  const fleetNos = vehicles.map((v) => v.fleet_no)
+  const driverNames = drivers.map((d) => d.full_name)
+
+  return (
+    <div className="page space-y-4">
+      <p className="max-w-3xl text-sm text-status-neutral">
+        The <span className="font-medium text-navy">standing set of trips</span> {branchLabel} runs — the buses, routes, times and usual drivers that repeat.
+        Set the days each trip runs once here; the <Link to="/operations/daily-plan" className="font-medium text-brand hover:underline">Daily Plan</Link> then
+        loads them in one click, so each day only needs its small changes.
+      </p>
+
+      {/* Day view + search */}
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="inline-flex overflow-hidden rounded-lg border border-black/15">
+          <button onClick={() => setDay(null)} className={clsx('px-3 py-1.5 text-xs font-semibold', day === null ? 'bg-navy text-white' : 'bg-white text-navy hover:bg-canvas')}>All · {total}</button>
+          {ALL_DAYS.map((d) => (
+            <button key={d} onClick={() => setDay(d)} title={`Trips that run on ${DAY_LONG[d]}`}
+              className={clsx('border-l border-black/10 px-2.5 py-1.5 text-xs font-semibold', day === d ? 'bg-navy text-white' : 'bg-white text-navy hover:bg-canvas')}>
+              {DAY_SHORT[d]} <span className={day === d ? 'text-white/70' : 'text-status-neutral'}>{perDay(d)}</span>
+            </button>
+          ))}
+        </div>
+        <div className="relative min-w-[200px] flex-1">
+          <Search size={15} className="pointer-events-none absolute left-3 top-2.5 text-status-neutral" />
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search bus, place, driver, time…"
+            className="w-full rounded-lg border border-black/15 bg-white py-2 pl-9 pr-8 text-sm text-navy outline-none focus:border-brand" />
+          {q && <button onClick={() => setQ('')} className="absolute right-2 top-2 rounded p-0.5 text-status-neutral hover:text-navy" aria-label="Clear search"><X size={14} /></button>}
+        </div>
+        {canPlan && <Button variant="secondary" onClick={() => setCopyOpen(true)}><Copy size={14} /> Copy from a day</Button>}
+      </div>
+
+      {error && <div className="rounded-lg border border-status-critical/30 bg-status-critical/5 px-3 py-2 text-sm text-status-critical">{error}</div>}
+
+      {total === 0 && !canPlan ? (
+        <div className="card flex flex-col items-center gap-2 py-12 text-center text-sm text-status-neutral">
+          <CalendarRange size={26} className="text-status-neutral/60" /> No Master Plan set up for {branchLabel} yet.
+        </div>
+      ) : canPlan ? (
+        <div className="card p-4">
+          <div className="overflow-x-auto rounded-lg border border-black/10">
+            <table className="w-full min-w-[1040px] text-left">
+              <thead className="bg-canvas text-[10px] uppercase tracking-wide text-status-neutral">
+                <tr>
+                  <th className="px-2 py-2 font-medium">Time</th><th className="px-2 py-2 font-medium">Type</th>
+                  <th className="px-2 py-2 font-medium">Bus</th><th className="px-2 py-2 font-medium">Reg</th>
+                  <th className="px-2 py-2 font-medium">From</th><th className="px-2 py-2 font-medium">To</th>
+                  <th className="px-2 py-2 font-medium">Usual driver</th><th className="px-2 py-2 font-medium">Runs on</th><th />
+                </tr>
+              </thead>
+              <tbody>
+                {visible.length === 0 && (
+                  <tr><td colSpan={9} className="px-3 py-8 text-center text-sm text-status-neutral">
+                    {total === 0 ? 'No trips yet — add rows below, or copy a day you have already planned.' : 'No trips match.'}
+                  </td></tr>
+                )}
+                {visible.map((r) => (
+                  <tr key={r.k} className={clsx('border-t border-black/5', !isBlank(r) && !isReady(r) && 'bg-status-warning/5')}>
+                    <td className="w-28 px-1.5 py-1"><input type="time" className={cellCls} value={r.departure_time} onChange={(e) => setRow(r.k, { departure_time: e.target.value })} /></td>
+                    <td className="w-28 px-1.5 py-1"><select className={cellCls} value={r.trip_type} onChange={(e) => setType(r.k, e.target.value as TripType)}><option value="pickup">Pickup</option><option value="knockoff">Knock-off</option></select></td>
+                    <td className="w-28 px-1.5 py-1"><select className={cellCls} value={r.fleet_no} onChange={(e) => onFleet(r.k, e.target.value)}><option value="">Bus…</option>{optsWith(fleetNos, r.fleet_no).map((n) => <option key={n} value={n}>{n}</option>)}</select></td>
+                    <td className="whitespace-nowrap px-2 py-1 text-sm text-status-neutral">{r.reg_no || '—'}</td>
+                    <td className="px-1.5 py-1"><select className={clsx(cellCls, r.from_location === GATE && 'font-medium text-brand')} value={r.from_location} onChange={(e) => setRow(r.k, { from_location: e.target.value })}><option value="">From…</option>{optsWith(locationOptions, r.from_location).map((n) => <option key={n} value={n}>{n}</option>)}</select></td>
+                    <td className="px-1.5 py-1"><select className={clsx(cellCls, r.to_location === GATE && 'font-medium text-brand')} value={r.to_location} onChange={(e) => setRow(r.k, { to_location: e.target.value })}><option value="">To…</option>{optsWith(locationOptions, r.to_location).map((n) => <option key={n} value={n}>{n}</option>)}</select></td>
+                    <td className="w-40 px-1.5 py-1"><select className={cellCls} value={r.driver_name} onChange={(e) => setRow(r.k, { driver_name: e.target.value })}><option value="">Any driver</option>{optsWith(driverNames, r.driver_name).map((n) => <option key={n} value={n}>{n}</option>)}</select></td>
+                    <td className="px-1.5 py-1">
+                      <div className="flex gap-0.5" title={daysLabel(r.days)}>
+                        {ALL_DAYS.map((d) => (
+                          <button key={d} onClick={() => toggleDay(r.k, d)} aria-pressed={r.days.includes(d)} aria-label={`${DAY_LONG[d]}`}
+                            className={clsx('h-7 w-7 rounded-md text-[11px] font-semibold', r.days.includes(d) ? 'bg-navy text-white' : 'border border-black/15 bg-white text-status-neutral hover:bg-canvas')}>
+                            {DAY_SHORT[d][0]}
+                          </button>
+                        ))}
+                      </div>
+                    </td>
+                    <td className="px-1.5 py-1"><button onClick={() => removeRow(r.k)} className="rounded p-1 text-status-neutral hover:bg-status-critical/10 hover:text-status-critical" title="Remove"><Trash2 size={14} /></button></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <button onClick={() => addRow('pickup')} className="inline-flex items-center gap-1 rounded-lg border border-dashed border-navy/25 px-3 py-1.5 text-xs font-medium text-brand hover:border-brand"><Plus size={14} /> Pickup</button>
+            <button onClick={() => addRow('knockoff')} className="inline-flex items-center gap-1 rounded-lg border border-dashed border-navy/25 px-3 py-1.5 text-xs font-medium text-brand hover:border-brand"><Plus size={14} /> Knock-off</button>
+            <div className="ml-auto flex items-center gap-2">
+              {dirty && <span className="text-xs font-medium text-[#8a6d10]">Unsaved changes</span>}
+              {dirty && <Button variant="secondary" onClick={discard}><Undo2 size={14} /> Discard</Button>}
+              <Button onClick={save} disabled={!dirty}><Check size={15} /> Save Master Plan</Button>
+            </div>
+          </div>
+          <p className="mt-2 text-[11px] text-status-neutral">Tap the day letters to choose which days a trip runs. Leave the driver as <b>Any driver</b> when it changes with the shift — it can be set on the day.</p>
+        </div>
+      ) : (
+        <div className="card overflow-hidden">
+          <table className="w-full text-left text-sm">
+            <thead className="bg-navy text-white"><tr>
+              <th className="px-4 py-2.5 font-medium">Time</th><th className="px-4 py-2.5 font-medium">Type</th><th className="px-4 py-2.5 font-medium">Bus</th>
+              <th className="px-4 py-2.5 font-medium">Route</th><th className="px-4 py-2.5 font-medium">Usual driver</th><th className="px-4 py-2.5 font-medium">Runs on</th>
+            </tr></thead>
+            <tbody>
+              {visible.map((r, i) => (
+                <tr key={r.k} className={clsx(i % 2 && 'bg-canvas/40')}>
+                  <td className="px-4 py-2.5 font-display font-bold text-navy">{r.departure_time || '—'}</td>
+                  <td className="px-4 py-2.5">{TRIP_LABEL[r.trip_type]}</td>
+                  <td className="px-4 py-2.5 text-navy">{r.fleet_no}{r.reg_no && <span className="text-status-neutral"> · {r.reg_no}</span>}</td>
+                  <td className="px-4 py-2.5"><span className="inline-flex items-center gap-1.5">{r.from_location}<ArrowRight size={13} className="text-status-neutral" />{r.to_location}</span></td>
+                  <td className="px-4 py-2.5 text-status-neutral">{r.driver_name || 'Any'}</td>
+                  <td className="px-4 py-2.5 text-status-neutral">{daysLabel(r.days)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="px-4 py-2 text-xs text-status-neutral">View only — Operations and Route Supervisors can edit the Master Plan.</p>
+        </div>
+      )}
+
+      <CopyDayModal open={copyOpen} onClose={() => setCopyOpen(false)} branch={branch}
+        existing={draft.filter((r) => !isBlank(r))}
+        onCopy={(newRows) => { edit((rs) => [...rs.filter((r) => !isBlank(r)), ...newRows]); setCopyOpen(false) }} />
+    </div>
+  )
+}
+
+// Start (or top up) the Master Plan from a day that has already been planned.
+function CopyDayModal({ open, onClose, branch, existing, onCopy }: {
+  open: boolean; onClose: () => void; branch: string; existing: Row[]; onCopy: (rows: Row[]) => void
+}) {
+  const plan = useDailyPlan()
+  const [date, setDate] = useState(iso(new Date()))
+  const [mode, setMode] = useState<'every' | 'weekdays' | 'same'>('every')
+  const dayTrips = plan.filter((t) => t.branch === branch && t.date === date)
+  const have = new Set(existing.map(tripKey))
+  const fresh = dayTrips.filter((t) => !have.has(tripKey(t)))
+  const wd = weekdayOf(date)
+  const days = mode === 'every' ? [...ALL_DAYS] : mode === 'weekdays' ? [1, 2, 3, 4, 5] : [wd]
+  function copy() {
+    onCopy(fresh.map((t) => ({
+      k: nextKey(), trip_type: t.trip_type, fleet_no: t.fleet_no, reg_no: t.reg_no, from_location: t.from_location,
+      to_location: t.to_location, departure_time: t.departure_time, driver_name: t.driver_name, days,
+    })))
+  }
+  const chip = (v: typeof mode, label: string) => (
+    <button onClick={() => setMode(v)} className={clsx('rounded-full px-3 py-1 text-xs font-medium', mode === v ? 'bg-navy text-white' : 'border border-black/15 bg-white text-navy hover:bg-canvas')}>{label}</button>
+  )
+  return (
+    <Modal open={open} onClose={onClose} title="Copy from a day" subtitle="Bring a day you've already planned into the Master Plan."
+      footer={<><Button variant="secondary" onClick={onClose}>Cancel</Button><Button onClick={copy} disabled={fresh.length === 0}><Copy size={14} /> Copy {fresh.length} trip{fresh.length === 1 ? '' : 's'}</Button></>}>
+      <div className="space-y-4">
+        <label className="block"><span className="mb-1 block text-xs font-medium text-navy">Daily Plan date</span>
+          <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className="w-full rounded-lg border border-black/15 bg-white px-3 py-2.5 text-sm text-navy outline-none focus:border-brand" />
+        </label>
+        <div>
+          <span className="mb-1.5 block text-xs font-medium text-navy">The copied trips run on</span>
+          <div className="flex flex-wrap gap-1.5">{chip('every', 'Every day')}{chip('weekdays', 'Mon–Fri')}{chip('same', `${DAY_LONG[wd]}s only`)}</div>
+        </div>
+        <p className="text-sm text-status-neutral">
+          {dayTrips.length === 0 ? 'No trips planned on that day.'
+            : fresh.length === 0 ? `All ${dayTrips.length} trips from that day are already in the Master Plan.`
+            : `${fresh.length} of ${dayTrips.length} trips will be added${fresh.length < dayTrips.length ? ' (the rest are already in)' : ''}. You can adjust them before saving.`}
+        </p>
+      </div>
+    </Modal>
+  )
+}

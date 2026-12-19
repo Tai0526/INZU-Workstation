@@ -65,6 +65,7 @@ export const NAV: NavNode[] = [
     module: 'operations', label: 'Operations', icon: RouteIcon,
     pages: [
       { label: 'Overview', path: '/operations', blurb: 'Bussing insight from what is being entered: trips per day, which weekdays need more buses, utilisation and pressure days — so the plan keeps improving.' },
+      { label: 'Master Plan', path: '/operations/master-plan', blurb: 'The standing set of trips that repeat — bus, route, time, usual driver and the days each runs. The Daily Plan loads it in one click, so each day only needs its small changes.' },
       { label: 'Daily Plan', path: '/operations/daily-plan', blurb: 'The day’s intended movements — driver, bus, from → to (default Main Mine Gate), departure time. Mobile-friendly entry; exportable; total trips at a glance.' },
       { label: 'Weekly Plan', path: '/operations/weekly-plan', blurb: 'Assign drivers to vehicles for the week. Drag (or tap) on-shift drivers onto a bus; pull in off-duty drivers to cover a shortage and it logs overtime automatically.' },
       { label: 'Bus Allocation', path: '/operations/allocation', blurb: 'The actuals report of how buses moved — driver, bus, route, time and passengers carried. Routes are pulled from the Mileage catalogue.' },
