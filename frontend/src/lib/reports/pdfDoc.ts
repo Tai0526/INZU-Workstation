@@ -19,6 +19,8 @@ export interface PdfTable {
   columnStyles?: Record<number, PdfColStyle>
   /** Start this table on a fresh page (e.g. knock-offs on their own page). */
   breakBefore?: boolean
+  /** Text colour for single cells, keyed "row:col" (body rows, 0-based). */
+  cellColors?: Record<string, [number, number, number]>
 }
 
 export function buildTablePdf(opts: { title: string; subtitle?: string; tables: PdfTable[]; landscape?: boolean; dense?: boolean }): jsPDF {
@@ -51,6 +53,10 @@ export function buildTablePdf(opts: { title: string; subtitle?: string; tables: 
       headStyles: { fillColor: [15, 27, 51], textColor: 255, fontStyle: 'bold', halign: 'left' },
       alternateRowStyles: { fillColor: [246, 247, 249] },
       columnStyles: t.columnStyles as never,
+      didParseCell: t.cellColors ? (d) => {
+        const c = d.section === 'body' ? t.cellColors![`${d.row.index}:${d.column.index}`] : undefined
+        if (c) d.cell.styles.textColor = c
+      } : undefined,
       margin: { left: M, right: M },
     })
     // @ts-expect-error lastAutoTable is added by the plugin

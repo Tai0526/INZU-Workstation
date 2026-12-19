@@ -19,9 +19,10 @@ import BusTripCounts from '@/components/ops/BusTripCounts'
 import { ExportMenu, PERIODS, localToday, periodOf, shiftDate, toMin } from '@/components/ops/kit'
 import { type Allocation, type AllocationInput, type DailyPlanTrip, type TripType, TRIP_LABEL, DEFAULT_TO_LOCATION } from '@/lib/operations/types'
 import { useLocations } from '@/lib/operations/locations'
-import { downloadAllocTemplate, parseAllocations, exportAllocations, type AllocImportResult } from '@/lib/operations/excel'
-import { exportReportWord, esc, type ReportInput } from '@/lib/reports/exporter'
-import { downloadTablePdf, type PdfTable } from '@/lib/reports/pdfDoc'
+import { downloadAllocTemplate, parseAllocations, type AllocImportResult } from '@/lib/operations/excel'
+import { buildStory, storyPdf, storyReport, exportStoryExcel } from '@/lib/operations/allocStory'
+import { exportReportWord } from '@/lib/reports/exporter'
+import { downloadTablePdf } from '@/lib/reports/pdfDoc'
 import { useRecipients, recipientsStore, isValidEmail } from '@/lib/reports/recipients'
 
 const inputCls = 'w-full rounded-lg border border-black/15 bg-white px-3 py-2 text-sm text-navy outline-none focus:border-brand'
@@ -45,17 +46,6 @@ const nowHM = () => { const d = new Date(); return `${String(d.getHours()).padSt
 // Mine entry points — the fixed end of every run (the other end is a searchable place).
 const GATES = [DEFAULT_TO_LOCATION, 'TWE']
 const joinRoute = (from: string, to: string) => [from.trim(), to.trim()].filter(Boolean).join(' → ')
-// Split a stored "From → To" route back into its two ends, for the PDF columns.
-// Older single-place rows default the mine-gate end by trip type.
-const splitRoute = (location: string, type: TripType): [string, string] => {
-  const parts = (location || '').split('→').map((s) => s.trim()).filter(Boolean)
-  if (parts.length >= 2) return [parts[0], parts[1]]
-  const single = parts[0] || ''
-  return type === 'pickup' ? [single, DEFAULT_TO_LOCATION] : [DEFAULT_TO_LOCATION, single]
-}
-// A run is "planned" when it fulfils a Daily Plan trip that still exists.
-// `plannedIds` is the set of allocation ids that are linked to a live plan trip.
-const isPlannedRun = (a: Allocation, plannedIds: Set<string>) => plannedIds.has(a.id)
 // Quick-pick reasons offered when logging a run (free text is still allowed).
 const RUN_REASONS = ['Excess passengers', 'Breakdown', 'Tyre puncture', 'Delay', 'Traffic', 'No passengers', 'Late driver']
 // "INZ 067", "INZ67", "inz-67" → INZ67, so Workstation and Geotab bus names compare.
@@ -114,49 +104,6 @@ function GeotabDetail({ check }: { check?: TripCheck }) {
 }
 
 // ── Reports (PDF + Word + email) — built from the actuals ─────────────────────
-function allocReport(date: string, branchLabel: string, pickups: Allocation[], knockoffs: Allocation[], plannedIds: Set<string>): ReportInput {
-  const group = (label: string, runs: Allocation[]) => {
-    const pax = runs.reduce((s, r) => s + (r.passengers ?? 0), 0)
-    const rows = runs.map((r) => {
-      const tag = isPlannedRun(r, plannedIds) ? 'Planned' : 'Unplanned'
-      return `<tr><td>${esc(r.driver_name || '—')}</td><td>${esc(r.fleet_no)}</td><td>${esc(r.reg_no)}</td><td>${esc(r.location)}</td><td>${esc(r.departure_time || '—')}</td><td class="num">${r.passengers ?? '—'}</td><td>${tag}</td><td>${esc(r.notes || '')}</td></tr>`
-    }).join('')
-    const head = '<tr><th>Driver</th><th>Fleet No</th><th>Reg No</th><th>Route</th><th>Time</th><th class="num">Pax</th><th>Status</th><th>Notes</th></tr>'
-    const empty = '<tr><td colspan="8" style="text-align:center;color:#6B7280">None</td></tr>'
-    const total = runs.length ? `<tr class="tot"><td colspan="5">Total passengers</td><td class="num">${pax}</td><td colspan="2"></td></tr>` : ''
-    return `<h2>${label} — ${runs.length} run${runs.length === 1 ? '' : 's'}</h2><table><thead>${head}</thead><tbody>${rows || empty}${total}</tbody></table>`
-  }
-  const totalPax = pickups.concat(knockoffs).reduce((s, r) => s + (r.passengers ?? 0), 0)
-  return {
-    title: `Daily Bus Allocation — ${branchLabel}`,
-    subtitle: `${date} · ${pickups.length + knockoffs.length} runs · ${totalPax} passengers`,
-    body: group('Pickups', pickups) + group('Knock-offs', knockoffs),
-    landscape: true,
-    filenameBase: `Bus Allocation - ${branchLabel} - ${date}`,
-  }
-}
-function allocPdf(date: string, branchLabel: string, pickups: Allocation[], knockoffs: Allocation[], plannedIds: Set<string>) {
-  const head = ['Driver', 'Fleet No', 'Reg No', 'From', 'To', 'Time', 'Pax', 'Status', 'Notes']
-  const rowsOf = (runs: Allocation[], type: TripType) => runs.map((r) => {
-    const [from, to] = splitRoute(r.location, type)
-    return [r.driver_name || '-', r.fleet_no, r.reg_no, from, to, r.departure_time || '-', r.passengers ?? '-', isPlannedRun(r, plannedIds) ? 'Planned' : 'Unplanned', r.notes || '']
-  })
-  const totalPax = pickups.concat(knockoffs).reduce((s, r) => s + (r.passengers ?? 0), 0)
-  // Fixed widths for the narrow columns; From/To/Notes share the rest — keeps the
-  // 9 columns fitting an A4 portrait page.
-  const colStyles = { 0: { cellWidth: 70 }, 1: { cellWidth: 44 }, 2: { cellWidth: 50 }, 5: { cellWidth: 30 }, 6: { cellWidth: 24, halign: 'right' as const }, 7: { cellWidth: 48 } }
-  const tables: PdfTable[] = [
-    { heading: `Pickups (${pickups.length})`, head, rows: rowsOf(pickups, 'pickup'), columnStyles: colStyles },
-    { heading: `Knock-offs (${knockoffs.length})`, head, rows: rowsOf(knockoffs, 'knockoff'), columnStyles: colStyles, breakBefore: true },
-  ]
-  return {
-    title: `Daily Bus Allocation — ${branchLabel}`,
-    subtitle: `${date} · ${pickups.length + knockoffs.length} runs · ${totalPax} passengers · pickups & knock-offs on separate pages`,
-    tables, landscape: false, dense: true,
-    filename: `Bus Allocation - ${branchLabel} - ${date}.pdf`,
-  }
-}
-
 export default function BusAllocation() {
   const { user } = useAuth()
   const role = user!.role
@@ -219,10 +166,10 @@ export default function BusAllocation() {
       notes: c.detected ? `Seen by Geotab: ${seenLine(c)}` : 'Seen by Geotab',
     } })
   }
+  // The day as a story, for the exports: planned vs Geotab times, on time / early / late.
+  const story = () => buildStory({ plan: dayPlan, runs: dayRuns, links, checks: dayChecks })
   const pendingPlan = dayPlan.filter((t) => !actualByPlan.has(t.id))
   const loggedPlan = dayPlan.filter((t) => actualByPlan.has(t.id))
-  const pickups = dayRuns.filter((r) => r.trip_type === 'pickup')
-  const knockoffs = dayRuns.filter((r) => r.trip_type === 'knockoff')
   const totalPax = dayRuns.reduce((s, r) => s + (r.passengers ?? 0), 0)
   const loggedCount = loggedPlan.length
   const missingCount = pendingPlan.length
@@ -374,9 +321,9 @@ export default function BusAllocation() {
         {canPlan && <Button variant="secondary" onClick={() => setImportOpen(true)}><Upload size={15} /> Upload</Button>}
         <div className="sm:ml-auto">
           <ExportMenu items={[
-            { label: 'Excel', icon: <Download size={14} />, onClick: () => exportAllocations(dayRuns, branchLabel) },
-            { label: 'PDF', icon: <FileText size={14} />, onClick: () => downloadTablePdf(allocPdf(date, branchLabel, pickups, knockoffs, plannedIds)) },
-            { label: 'Word', icon: <FileType size={14} />, onClick: () => exportReportWord(allocReport(date, branchLabel, pickups, knockoffs, plannedIds)) },
+            { label: 'Excel', icon: <Download size={14} />, onClick: () => { const st = story(); void exportStoryExcel(date, branchLabel, st.rows, st.summary) } },
+            { label: 'PDF', icon: <FileText size={14} />, onClick: () => { const st = story(); downloadTablePdf(storyPdf(date, branchLabel, st.rows, st.summary)) } },
+            { label: 'Word', icon: <FileType size={14} />, onClick: () => { const st = story(); exportReportWord(storyReport(date, branchLabel, st.rows, st.summary)) } },
             { label: 'Email', icon: <Mail size={14} />, onClick: () => setEmailOpen(true) },
           ]} />
         </div>
@@ -453,7 +400,7 @@ export default function BusAllocation() {
       <MultiRunModal open={multiOpen} onClose={() => setMultiOpen(false)} branch={branch} date={date} vehicles={vehicles} drivers={drivers} locations={locations} />
       <RunModal state={runModal} onClose={() => setRunModal({ open: false, editing: null })} branch={branch} date={date} vehicles={vehicles} drivers={drivers} locations={locations} />
       <AllocImportModal open={importOpen} onClose={() => setImportOpen(false)} branch={branch} />
-      <AllocEmailModal open={emailOpen} onClose={() => setEmailOpen(false)} date={date} branchLabel={branchLabel} pickups={pickups} knockoffs={knockoffs} plannedIds={plannedIds} />
+      <AllocEmailModal open={emailOpen} onClose={() => setEmailOpen(false)} date={date} branchLabel={branchLabel} runCount={dayRuns.length} makePdf={() => { const st = story(); return storyPdf(date, branchLabel, st.rows, st.summary) }} />
 
       {!ROLES[role].canToggleBranch && <p className="text-xs text-status-neutral">Showing {branchLabel} only.</p>}
     </div>
@@ -848,7 +795,7 @@ function blank(branch: BranchCode, date: string): AllocationInput {
   return { branch, date, trip_type: 'pickup', driver_name: '', fleet_no: '', reg_no: '', route_id: '', location: '', departure_time: '', passengers: null, planned_km: 0, notes: '' }
 }
 
-function AllocEmailModal({ open, onClose, date, branchLabel, pickups, knockoffs, plannedIds }: { open: boolean; onClose: () => void; date: string; branchLabel: string; pickups: Allocation[]; knockoffs: Allocation[]; plannedIds: Set<string> }) {
+function AllocEmailModal({ open, onClose, date, branchLabel, runCount, makePdf }: { open: boolean; onClose: () => void; date: string; branchLabel: string; runCount: number; makePdf: () => ReturnType<typeof storyPdf> }) {
   const recipients = useRecipients()
   const [sel, setSel] = useState<Set<string>>(new Set())
   const [name, setName] = useState(''); const [email, setEmail] = useState('')
@@ -865,10 +812,10 @@ function AllocEmailModal({ open, onClose, date, branchLabel, pickups, knockoffs,
   function send() {
     const chosen = recipients.filter((r) => sel.has(r.id))
     if (!chosen.length) return
-    downloadTablePdf(allocPdf(date, branchLabel, pickups, knockoffs, plannedIds))
+    downloadTablePdf(makePdf())
     const to = chosen.map((r) => r.email).join(',')
     const subject = `Bus Allocation — ${branchLabel} — ${date}`
-    const body = `Good day,\n\nPlease find attached the bus allocation for ${date} (${branchLabel}).\n\nKind regards,`
+    const body = `Good day,\n\nPlease find attached the bus allocation for ${date} (${branchLabel}): each planned trip with when it was due to leave, when Geotab saw it leave and arrive, and whether it was on time.\n\nKind regards,`
     const a = document.createElement('a')
     a.href = `mailto:${to}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`
     a.click()
@@ -877,7 +824,7 @@ function AllocEmailModal({ open, onClose, date, branchLabel, pickups, knockoffs,
   const selCount = recipients.filter((r) => sel.has(r.id)).length
 
   return (
-    <Modal open={open} onClose={onClose} title="Email allocation" subtitle={`${branchLabel} · ${date} · ${pickups.length + knockoffs.length} runs`}
+    <Modal open={open} onClose={onClose} title="Email allocation" subtitle={`${branchLabel} · ${date} · ${runCount} runs`}
       footer={<><Button variant="secondary" onClick={onClose}>Cancel</Button><Button onClick={send} disabled={selCount === 0}><Mail size={15} /> Download PDF &amp; open email ({selCount})</Button></>}>
       <div className="space-y-3">
         <div className="rounded-lg border border-black/10">
