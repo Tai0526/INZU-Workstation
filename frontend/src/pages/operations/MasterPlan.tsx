@@ -10,7 +10,9 @@ import Button from '@/components/ui/Button'
 import { AttentionStrip, FilterChips, IssueTag, PeriodRow, SearchBox, Segmented, StatTile, periodOf } from '@/components/ops/kit'
 import { useVehicles } from '@/lib/fleet/store'
 import { useDrivers } from '@/lib/drivers/store'
-import { useDailyPlan } from '@/lib/operations/store'
+import { useDailyPlan, useWeeklyAssign } from '@/lib/operations/store'
+import SearchableSelect from '@/components/ui/SearchableSelect'
+import { currentWeek } from '@/lib/operations/planSync'
 import { useLocations } from '@/lib/operations/locations'
 import { DEFAULT_TO_LOCATION, TRIP_LABEL, type TripType } from '@/lib/operations/types'
 import {
@@ -42,6 +44,14 @@ export default function MasterPlan() {
   const drivers = useDrivers().filter((d) => d.branch === branch)
   const locationOptions = useLocations(branch)
   useMasterPlan() // re-render when the saved plan changes (another user, another tab)
+  const weekly = useWeeklyAssign()
+  const week = currentWeek()
+  // Who is on which bus this week (Weekly Plan), shown beside each driver and bus in the pickers.
+  const busOfDriver = useMemo(() => {
+    const m = new Map<string, string>()
+    for (const a of weekly) if (a.branch === branch && !a.overtime && a.week_start <= week.end && a.week_end >= week.start) m.set(a.driver_name.replace(/\s*\(demo\)$/, ''), a.fleet_no)
+    return m
+  }, [weekly, branch, week.start, week.end])
   const saved = masterPlanStore.forBranch(branch)
   const savedRows: Row[] = useMemo(() => saved.map((t) => ({ ...t, k: t.id })).sort((a, b) => (a.departure_time || '99').localeCompare(b.departure_time || '99')), [JSON.stringify(saved)]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -124,16 +134,18 @@ export default function MasterPlan() {
     return out
   }
 
-  const optsWith = (opts: string[], val: string) => (val && !opts.includes(val) ? [val, ...opts] : opts)
-  const fleetNos = vehicles.map((v) => v.fleet_no)
-  const driverNames = drivers.map((d) => d.full_name)
+  // Type-to-search options. Each shows what helps pick: a bus's reg and seats, a driver's bus this week.
+  const withValue = (opts: { value: string; label: string; sub?: string }[], val: string) => (val && !opts.some((o) => o.value === val) ? [{ value: val, label: val }, ...opts] : opts)
+  const busOpts = vehicles.map((v) => ({ value: v.fleet_no, label: v.fleet_no, sub: [v.reg_plate, v.capacity ? `${v.capacity} seats` : ''].filter(Boolean).join(' · ') }))
+  const driverOpts = drivers.map((d) => ({ value: d.full_name, label: d.full_name, sub: busOfDriver.get(d.full_name) ? `on ${busOfDriver.get(d.full_name)} this week` : 'not on a bus this week' }))
+  const placeOpts = locationOptions.map((n) => ({ value: n, label: n }))
 
   return (
     <div className="page space-y-4">
       <p className="max-w-3xl text-sm text-status-neutral">
         The <span className="font-medium text-navy">standing set of trips</span> {branchLabel} runs — the buses, routes, times and usual drivers that repeat.
         Set the days each trip runs once here; the <Link to="/operations/daily-plan" className="font-medium text-brand hover:underline">Daily Plan</Link> then
-        loads them in one click, so each day only needs its small changes.
+        loads them in one click, so each day only needs its small changes. Drivers stay in step with the Weekly Plan.
       </p>
 
       {/* Summary — tiles filter the list */}
@@ -185,7 +197,7 @@ export default function MasterPlan() {
                   <th className="px-2 py-2 font-medium">Time</th><th className="px-2 py-2 font-medium">Type</th>
                   <th className="px-2 py-2 font-medium">Bus</th><th className="px-2 py-2 font-medium">Reg</th>
                   <th className="px-2 py-2 font-medium">From</th><th className="px-2 py-2 font-medium">To</th>
-                  <th className="px-2 py-2 font-medium">Usual driver</th><th className="px-2 py-2 font-medium">Runs on</th><th />
+                  <th className="px-2 py-2 font-medium">Driver</th><th className="px-2 py-2 font-medium">Runs on</th><th />
                 </tr>
               </thead>
               <tbody>
@@ -198,11 +210,11 @@ export default function MasterPlan() {
                   <tr key={r.k} className={clsx('border-t border-black/5', issues.has(r.k) && 'bg-status-warning/[0.07]')}>
                     <td className="w-28 px-1.5 py-1"><input type="time" className={cellCls} value={r.departure_time} onChange={(e) => setRow(r.k, { departure_time: e.target.value })} /></td>
                     <td className="w-28 px-1.5 py-1"><select className={cellCls} value={r.trip_type} onChange={(e) => setType(r.k, e.target.value as TripType)}><option value="pickup">Pickup</option><option value="knockoff">Knock-off</option></select></td>
-                    <td className="w-28 px-1.5 py-1"><select className={cellCls} value={r.fleet_no} onChange={(e) => onFleet(r.k, e.target.value)}><option value="">Bus…</option>{optsWith(fleetNos, r.fleet_no).map((n) => <option key={n} value={n}>{n}</option>)}</select></td>
+                    <td className="w-32 px-1.5 py-1"><SearchableSelect floating className={cellCls} value={r.fleet_no} onChange={(v) => onFleet(r.k, v)} placeholder="Bus…" options={withValue(busOpts, r.fleet_no)} emptyText="No bus matches" /></td>
                     <td className="whitespace-nowrap px-2 py-1 text-sm text-status-neutral">{r.reg_no || '—'}</td>
-                    <td className="px-1.5 py-1"><select className={clsx(cellCls, r.from_location === GATE && 'font-medium text-brand')} value={r.from_location} onChange={(e) => setRow(r.k, { from_location: e.target.value })}><option value="">From…</option>{optsWith(locationOptions, r.from_location).map((n) => <option key={n} value={n}>{n}</option>)}</select></td>
-                    <td className="px-1.5 py-1"><select className={clsx(cellCls, r.to_location === GATE && 'font-medium text-brand')} value={r.to_location} onChange={(e) => setRow(r.k, { to_location: e.target.value })}><option value="">To…</option>{optsWith(locationOptions, r.to_location).map((n) => <option key={n} value={n}>{n}</option>)}</select></td>
-                    <td className="w-40 px-1.5 py-1"><select className={cellCls} value={r.driver_name} onChange={(e) => setRow(r.k, { driver_name: e.target.value })}><option value="">Any driver</option>{optsWith(driverNames, r.driver_name).map((n) => <option key={n} value={n}>{n}</option>)}</select></td>
+                    <td className="px-1.5 py-1"><SearchableSelect floating className={clsx(cellCls, r.from_location === GATE && 'font-medium text-brand')} value={r.from_location} onChange={(v) => setRow(r.k, { from_location: v })} placeholder="From…" options={withValue(placeOpts, r.from_location)} allowClear={false} /></td>
+                    <td className="px-1.5 py-1"><SearchableSelect floating className={clsx(cellCls, r.to_location === GATE && 'font-medium text-brand')} value={r.to_location} onChange={(v) => setRow(r.k, { to_location: v })} placeholder="To…" options={withValue(placeOpts, r.to_location)} allowClear={false} /></td>
+                    <td className="w-48 px-1.5 py-1"><SearchableSelect floating className={cellCls} value={r.driver_name} onChange={(v) => setRow(r.k, { driver_name: v })} placeholder="Any driver" options={withValue(driverOpts, r.driver_name)} emptyText="No driver matches" /></td>
                     <td className="px-1.5 py-1">
                       <div className="flex gap-0.5" title={daysLabel(r.days)}>
                         {ALL_DAYS.map((d) => (
@@ -235,14 +247,14 @@ export default function MasterPlan() {
               <Button onClick={save} disabled={!dirty}><Check size={15} /> Save Master Plan</Button>
             </div>
           </div>
-          <p className="mt-2 text-[11px] text-status-neutral">Tap the day letters to choose which days a trip runs. Leave the driver as <b>Any driver</b> when it changes with the shift — it can be set on the day.</p>
+          <p className="mt-2 text-[11px] text-status-neutral">Tap the day letters to choose which days a trip runs. Type in the bus, place or driver boxes to search. Drivers follow the <Link to="/operations/weekly-plan" className="font-medium text-brand hover:underline">Weekly Plan</Link>: when a bus's crew changes there, its trips here take the new driver. A driver you set here stays until that bus changes in the Weekly Plan again.</p>
         </div>
       ) : (
         <div className="card overflow-hidden">
           <table className="w-full text-left text-sm">
             <thead className="bg-navy text-white"><tr>
               <th className="px-4 py-2.5 font-medium">Time</th><th className="px-4 py-2.5 font-medium">Type</th><th className="px-4 py-2.5 font-medium">Bus</th>
-              <th className="px-4 py-2.5 font-medium">Route</th><th className="px-4 py-2.5 font-medium">Usual driver</th><th className="px-4 py-2.5 font-medium">Runs on</th>
+              <th className="px-4 py-2.5 font-medium">Route</th><th className="px-4 py-2.5 font-medium">Driver</th><th className="px-4 py-2.5 font-medium">Runs on</th>
             </tr></thead>
             <tbody>
               {withDividers(visible, 6, (r) => (

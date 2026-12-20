@@ -15,6 +15,7 @@ import { useDrivers } from '@/lib/drivers/store'
 import { useVehicles } from '@/lib/fleet/store'
 import { useOperatedVehicles } from '@/lib/fleet/operated'
 import { useWeeklyAssign, weeklyAssignStore } from '@/lib/operations/store'
+import { changedBuses, syncMasterFromWeekly } from '@/lib/operations/planSync'
 import type { Driver } from '@/lib/drivers/types'
 import { driverShiftOnDate, dutyLabel, dutyHours, SHIFT_META, type ShiftType } from '@/lib/drivers/schedule'
 import { useScheduling } from '@/lib/drivers/scheduling'
@@ -61,6 +62,15 @@ export default function WeeklyPlan() {
   const ownedBuses = useVehicles().filter((v) => v.branch === branch && v.status !== 'grounded').sort((a, b) => a.fleet_no.localeCompare(b.fleet_no))
   const operatedAll = useOperatedVehicles().filter((v) => v.branch === branch && v.status !== 'grounded').sort((a, b) => a.fleet_no.localeCompare(b.fleet_no))
   const assigns = useWeeklyAssign()
+  // Weekly Plan → Master Plan: an edit made here gives the buses it touched their new driver
+  // in the Master Plan. Only on an edit (not on load), so a driver set by hand in the
+  // Master Plan stays until that bus is changed here again.
+  function edit(fn: () => void) {
+    const before = weeklyAssignStore.list()
+    fn()
+    const changed = changedBuses(before, weeklyAssignStore.list(), branch)
+    if (changed.size) syncMasterFromWeekly(branch, changed)
+  }
   useScheduling() // re-render when shift times / crews change so duty windows stay live
   useDriverShifts() // …and when a driver's morning/afternoon assignment changes
   const leaveMap = useDriverLeave() // …and when leave changes (on-leave drivers drop out of the pools)
@@ -165,7 +175,7 @@ export default function WeeklyPlan() {
       setOtError('')
     } else {
       if (weekAssigns.some((a) => a.fleet_no === fleet && a.driver_id === p.driverId && !a.overtime)) { setSelected(null); pickedRef.current = null; return }
-      weeklyAssignStore.add({ branch, week_start: period.start, week_end: period.end, fleet_no: fleet, driver_id: p.driverId, driver_name: p.name, overtime: false })
+      edit(() => weeklyAssignStore.add({ branch, week_start: period.start, week_end: period.end, fleet_no: fleet, driver_id: p.driverId, driver_name: p.name, overtime: false }))
     }
     setSelected(null)
     pickedRef.current = null
@@ -183,7 +193,7 @@ export default function WeeklyPlan() {
       return start <= e && s <= end
     })
     if (clash) { setOtError('That overlaps overtime this driver already has. Start it after the existing stint ends.'); return }
-    weeklyAssignStore.add({ branch, week_start: period.start, week_end: period.end, cover_start: start, cover_end: end, fleet_no: pendingOT.fleet, driver_id: pendingOT.driverId, driver_name: pendingOT.name, overtime: true })
+    edit(() => weeklyAssignStore.add({ branch, week_start: period.start, week_end: period.end, cover_start: start, cover_end: end, fleet_no: pendingOT.fleet, driver_id: pendingOT.driverId, driver_name: pendingOT.name, overtime: true }))
     setPendingOT(null)
   }
   function shiftPeriod(dir: -1 | 1) {
@@ -292,6 +302,7 @@ export default function WeeklyPlan() {
   function clearWeek() {
     if (weekAssigns.length === 0) return
     if (!confirm(`Clear all ${weekAssigns.length} assignment(s) for this period? This can't be undone.`)) return
+    // A full reset: leave the Master Plan drivers as they are until buses are assigned again.
     weekAssigns.forEach((a) => weeklyAssignStore.remove(a.id))
   }
   function saveToDocs() {
@@ -369,7 +380,7 @@ export default function WeeklyPlan() {
             </div>
             <div>
               <div className="font-display text-sm font-bold text-navy">{fmtDay(period.start)} → {fmtDay(addDaysISO(period.start, 7))}</div>
-              <div className="text-[11px] text-status-neutral">Shift change · Fri 10:00 · {weekAssigns.length} assignment{weekAssigns.length === 1 ? '' : 's'} · {weekAssigns.filter((a) => a.overtime).length} overtime</div>
+              <div className="text-[11px] text-status-neutral">Shift change · Fri 10:00 · Master Plan drivers follow this week · {weekAssigns.length} assignment{weekAssigns.length === 1 ? '' : 's'} · {weekAssigns.filter((a) => a.overtime).length} overtime</div>
             </div>
             <button onClick={goThisWeek} className="rounded-lg border border-black/15 px-3 py-1.5 text-xs font-medium text-navy hover:bg-canvas">This week</button>
             <button onClick={() => setCustom(true)} className="inline-flex items-center gap-1 rounded-lg border border-black/15 px-3 py-1.5 text-xs font-medium text-navy hover:bg-canvas"><CalendarRange size={13} /> Customise</button>
@@ -520,7 +531,7 @@ export default function WeeklyPlan() {
                                 <div className="truncate text-xs font-medium text-navy">{cleanName(a.driver_name)}</div>
                                 <div className={clsx('truncate text-[10px]', a.overtime ? 'font-medium text-[#8a6d10]' : 'text-status-neutral')} title={a.overtime ? `Cover ${cs} → ${ce}` : undefined}>{label}</div>
                               </div>
-                              {canPlan && <button onClick={(e) => { e.stopPropagation(); weeklyAssignStore.remove(a.id) }} className="shrink-0 rounded p-0.5 text-status-neutral hover:bg-status-critical/10 hover:text-status-critical"><X size={11} /></button>}
+                              {canPlan && <button onClick={(e) => { e.stopPropagation(); edit(() => weeklyAssignStore.remove(a.id)) }} className="shrink-0 rounded p-0.5 text-status-neutral hover:bg-status-critical/10 hover:text-status-critical"><X size={11} /></button>}
                             </div>
                           )
                         })}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { ChevronDown, Search, X, Check } from 'lucide-react'
 import clsx from 'clsx'
 
@@ -21,7 +21,7 @@ function focusNextAfter(root: HTMLElement | null) {
 }
 
 export default function SearchableSelect({
-  value, onChange, options, placeholder = 'Select…', className, disabled, allowClear = true, emptyText = 'No matches', advanceOnSelect = false,
+  value, onChange, options, placeholder = 'Select…', className, disabled, allowClear = true, emptyText = 'No matches', advanceOnSelect = false, floating = false,
 }: {
   value: string
   onChange: (v: string) => void
@@ -33,10 +33,15 @@ export default function SearchableSelect({
   emptyText?: string
   /** After picking an option, move focus to the next field (smooth mobile entry). */
   advanceOnSelect?: boolean
+  /** Float the list over the page (for cramped table cells inside a scrolling box, where it would be cut off). */
+  floating?: boolean
 }) {
   const [open, setOpen] = useState(false)
   const [q, setQ] = useState('')
+  const [hi, setHi] = useState(0) // highlighted option, for arrow keys + Enter
+  const [pos, setPos] = useState<CSSProperties>({})
   const ref = useRef<HTMLDivElement>(null)
+  const btnRef = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
     if (!open) return
@@ -44,6 +49,27 @@ export default function SearchableSelect({
     document.addEventListener('mousedown', onDocDown)
     return () => document.removeEventListener('mousedown', onDocDown)
   }, [open])
+
+  // Floating list: placed under (or above, near the bottom) the field; closes if the page scrolls.
+  function openList(initial = '') {
+    if (disabled) return
+    setQ(initial); setHi(0)
+    if (floating && btnRef.current) {
+      const r = btnRef.current.getBoundingClientRect()
+      const width = Math.max(r.width, 240)
+      const left = Math.min(r.left, window.innerWidth - width - 8)
+      const up = window.innerHeight - r.bottom < 280 && r.top > 280
+      setPos(up ? { position: 'fixed', left, width, bottom: window.innerHeight - r.top + 4 } : { position: 'fixed', left, width, top: r.bottom + 4 })
+    }
+    setOpen(true)
+  }
+  useEffect(() => {
+    if (!open || !floating) return
+    const close = (e: Event) => { if (ref.current && e.target instanceof Node && ref.current.contains(e.target)) return; setOpen(false) }
+    window.addEventListener('scroll', close, true); window.addEventListener('resize', close)
+    return () => { window.removeEventListener('scroll', close, true); window.removeEventListener('resize', close) }
+  }, [open, floating])
+  function pick(v: string) { onChange(v); setOpen(false); if (advanceOnSelect) focusNextAfter(ref.current); else btnRef.current?.focus() }
 
   const selected = options.find((o) => o.value === value)
   const filtered = useMemo(() => {
@@ -55,9 +81,16 @@ export default function SearchableSelect({
   return (
     <div ref={ref} className="relative">
       <button
+        ref={btnRef}
         type="button"
         disabled={disabled}
-        onClick={() => { if (disabled) return; setQ(''); setOpen((o) => !o) }}
+        onClick={() => { if (open) setOpen(false); else openList() }}
+        // Typing on the closed field opens it with what was typed, so "22" finds INZ 226 straight away.
+        onKeyDown={(e) => {
+          if (open || disabled) return
+          if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); openList(e.key) }
+          else if (e.key === 'ArrowDown' || e.key === 'Enter') { e.preventDefault(); openList() }
+        }}
         className={clsx(className, 'flex items-center justify-between gap-2 text-left', disabled && 'opacity-60')}
       >
         <span className={clsx('truncate', !selected && 'text-status-neutral')}>{selected ? selected.label : (value || placeholder)}</span>
@@ -70,24 +103,31 @@ export default function SearchableSelect({
       </button>
 
       {open && (
-        <div className="absolute left-0 right-0 z-40 mt-1 overflow-hidden rounded-lg border border-black/15 bg-white shadow-cardhover">
+        <div style={floating ? pos : undefined} className={clsx('z-50 overflow-hidden rounded-lg border border-black/15 bg-white shadow-cardhover', !floating && 'absolute left-0 right-0 mt-1')}>
           <div className="relative border-b border-black/5 p-1.5">
             <Search size={13} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-status-neutral" />
             <input
               autoFocus
               value={q}
-              onChange={(e) => setQ(e.target.value)}
+              onChange={(e) => { setQ(e.target.value); setHi(0) }}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowDown') { e.preventDefault(); setHi((h) => Math.min(h + 1, filtered.length - 1)) }
+                else if (e.key === 'ArrowUp') { e.preventDefault(); setHi((h) => Math.max(h - 1, 0)) }
+                else if (e.key === 'Enter') { e.preventDefault(); if (filtered[hi]) pick(filtered[hi].value) }
+                else if (e.key === 'Escape') { e.preventDefault(); setOpen(false); btnRef.current?.focus() }
+              }}
               placeholder="Type to search…"
               className="w-full rounded-md border border-black/10 bg-white py-1.5 pl-7 pr-2 text-sm text-navy outline-none focus:border-brand"
             />
           </div>
           <div className="max-h-56 overflow-y-auto py-1">
-            {filtered.map((o) => (
+            {filtered.map((o, i) => (
               <button
                 key={o.value}
                 type="button"
-                onClick={() => { onChange(o.value); setOpen(false); if (advanceOnSelect) focusNextAfter(ref.current) }}
-                className={clsx('flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm hover:bg-canvas', o.value === value && 'bg-brand-tint/40')}
+                onMouseEnter={() => setHi(i)}
+                onClick={() => pick(o.value)}
+                className={clsx('flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm', i === hi ? 'bg-canvas' : 'hover:bg-canvas', o.value === value && 'font-medium text-brand')}
               >
                 <span className="truncate text-navy">{o.label}</span>
                 {o.sub && <span className="ml-auto shrink-0 text-xs text-status-neutral">{o.sub}</span>}
