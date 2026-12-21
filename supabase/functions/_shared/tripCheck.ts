@@ -41,7 +41,7 @@ export interface Rule {
 export interface GpsPt { dateTime: string; latitude: number; longitude: number; speed?: number }
 
 /** A planned Daily Plan trip. */
-export interface PlanTrip { id: string; fleet_no: string; trip_type: TripType; from_location: string; to_location: string; departure_time: string }
+export interface PlanTrip { id: string; fleet_no: string; trip_type: TripType; from_location: string; to_location: string; departure_time: string; driver_name?: string }
 /** A run someone logged in Bus Allocation. plan_trip_id = the plan it fulfils, if linked. */
 export interface LoggedRun { id: string; fleet_no: string; trip_type: TripType; location: string; departure_time: string; plan_trip_id?: string
   /** The system logged it (a person may have corrected it since). */
@@ -51,7 +51,9 @@ export interface LoggedRun { id: string; fleet_no: string; trip_type: TripType; 
 
 // ── Outputs ─────────────────────────────────────────────────────────────────
 export interface Visit { place: string; enter: string; leave: string; stopped: boolean; areas: string[] }
-export interface Movement { fleet: string; depart: string; arrive: string; from: string; to: string; fromAreas: string[]; toAreas: string[] }
+/** A place a run called at on the way (dropping off or collecting) before going on. */
+export interface Stop { place: string; arrive: string; leave: string }
+export interface Movement { fleet: string; depart: string; arrive: string; from: string; to: string; fromAreas: string[]; toAreas: string[]; stops?: Stop[] }
 export interface DetectedRun extends Movement { trip_type: TripType; rule_id: string; rule_name: string }
 
 export type CheckStatus =
@@ -65,6 +67,7 @@ export type CheckStatus =
   | 'no_tracker'       // the bus sent no GPS, so nothing can be said
   | 'no_rule'          // no Geotab rule covers this kind of trip at this time yet, so it can't be checked
   | 'pending'          // still inside the time people have to log it (detected is set if it already ran)
+  | 'same_trip'        // planned twice: the bus made one run, credited to the other planned trip
   | 'dismissed'        // an unplanned run someone marked "not a trip" (kept by the server job)
 export interface Check {
   id: string
@@ -191,6 +194,28 @@ export function movementsOf(fleet: string, visits: Visit[]): Movement[] {
   return out
 }
 
+/**
+ * Places a bus calls at on its way to (or from) somewhere else. The Pineapple shuttle
+ * (INZ 139) sets people down at the Kalumbila Housing stop, then carries on: gate →
+ * Housing → Pineapple is ONE run to Pineapple with a stop, not a run to Housing.
+ */
+export const STOP_OVERS: { via: string; end: string }[] = [{ via: 'Kalumbila Housing', end: 'Pineapple' }]
+const STOP_OVER_MAX = 20 // minutes: standing longer than this ends the run there
+
+export function joinStopOvers(moves: Movement[]): Movement[] {
+  const out: Movement[] = []
+  for (const m of moves) {
+    const last = out[out.length - 1]
+    const wait = last ? (Date.parse(m.depart) - Date.parse(last.arrive)) / 60000 : Infinity
+    // Same bus, one leg straight after the other through the stop, in either direction; not a loop back.
+    const via = last && last.fleet === m.fleet && last.to === m.from && last.from !== m.to && wait >= 0 && wait <= STOP_OVER_MAX
+      && STOP_OVERS.some((s) => s.via === m.from && (s.end === m.to || s.end === last.from))
+    if (via) out[out.length - 1] = { ...last, to: m.to, arrive: m.arrive, toAreas: m.toAreas, stops: [...(last.stops ?? []), { place: m.from, arrive: last.arrive, leave: m.depart }] }
+    else out.push(m)
+  }
+  return out
+}
+
 // ── Site time ───────────────────────────────────────────────────────────────
 const toMin = (hm: string) => { const [h, m] = (hm || '0:0').split(':').map(Number); return (h || 0) * 60 + (m || 0) }
 /** Minutes past midnight, site time, for a UTC timestamp. */
@@ -296,6 +321,8 @@ const townOfLog = (l: LoggedRun) => { const [a = '', b = ''] = splitRoute(l.loca
 
 /** How near (minutes) an unlinked log must be to a planned time, or to the time Geotab saw the bus leave, to be that trip. */
 const LOG_NEAR_PLAN = 60, LOG_NEAR_RUN = 30
+/** Two planned trips by one bus and driver, same route, this close (minutes) can't both be run: no bus gets there and back. */
+const SAME_TRIP = 30
 
 export interface DayResult {
   checks: Check[]
@@ -304,6 +331,9 @@ export interface DayResult {
   /** Untouched auto-logged runs that repeat a run already logged: safe to remove. */
   superseded: string[]
 }
+
+/** "stopped at Kalumbila Housing 16:37, " for a run that called somewhere on the way. */
+export const stopsText = (stops: Stop[] | undefined, utcOffset = 2) => (stops ?? []).map((s) => `stopped at ${s.place} ${siteHM(s.arrive, utcOffset)}, `).join('')
 
 export const verifyDay = (input: VerifyInput): Check[] => reconcileDay(input).checks
 
@@ -394,13 +424,39 @@ export function reconcileDay(input: VerifyInput): DayResult {
   }
   adopt(own, false)
 
+  // The same trip planned twice (INZ 220 to Kisasa at 17:30 and again at 17:50, same
+  // driver, one departure at 18:03): the run goes to the nearer time and the other is
+  // marked as the same trip. Two departures seen = two real trips, left alone.
+  const sameAs = new Map<string, PlanTrip>()
+  for (let i = 0; i < planSorted.length; i++) for (let j = i + 1; j < planSorted.length; j++) {
+    const a = planSorted[i], b = planSorted[j]
+    if (!a.departure_time || !b.departure_time || toMin(b.departure_time) - toMin(a.departure_time) > SAME_TRIP) continue
+    if (a.trip_type !== b.trip_type || !a.fleet_no || canonFleet(a.fleet_no) !== canonFleet(b.fleet_no)) continue
+    if (a.driver_name && b.driver_name && a.driver_name.trim().toLowerCase() !== b.driver_name.trim().toLowerCase()) continue
+    const ta = townOf(a.trip_type, a.from_location, a.to_location), tb = townOf(b.trip_type, b.from_location, b.to_location)
+    if (![...meaning(ta)].some((x) => meaning(tb).has(x))) continue
+    const ra = own.get(a.id), rb = own.get(b.id)
+    if (!!ra === !!rb || sameAs.has(a.id) || sameAs.has(b.id)) continue
+    // Until the later one is well past its time, it may still be a second run.
+    if (nowMin < toMin(b.departure_time) + swapTol) continue
+    const run = (ra ?? rb)!
+    const keep = Math.abs(toMin(a.departure_time) - run.min) <= Math.abs(toMin(b.departure_time) - run.min) ? a : b
+    const drop = keep === a ? b : a
+    own.set(keep.id, run); own.set(drop.id, undefined); sameAs.set(drop.id, keep)
+    const la = loggedFor.get(drop.id)
+    if (la?.untouched) { // the system's log belongs with the trip that is kept
+      loggedFor.delete(drop.id)
+      if (loggedFor.has(keep.id)) superseded.add(la.id); else { loggedFor.set(keep.id, la); linked.set(la.id, keep.id) }
+    }
+  }
+
   // Pass 2: an unlogged planned trip its bus didn't run — did another bus run that
   // route close to the planned time? Not for logged trips (the log names the bus),
   // and not when the planned bus sent no GPS — it may have run with a dead
   // tracker, so crediting another bus would be a guess.
   const swap = new Map<string, typeof runs[number] | undefined>()
   for (const p of planSorted) {
-    if (own.get(p.id) || loggedFor.has(p.id) || !reporting.has(canonFleet(p.fleet_no))) continue
+    if (own.get(p.id) || sameAs.has(p.id) || loggedFor.has(p.id) || !reporting.has(canonFleet(p.fleet_no))) continue
     const at = toMin(p.departure_time)
     const town = townOf(p.trip_type, p.from_location, p.to_location)
     const hit = nearest((x) => x.r.trip_type === p.trip_type && sameTown(town, townOf(x.r.trip_type, x.r.from, x.r.to)), at, swapTol)
@@ -419,8 +475,12 @@ export function reconcileDay(input: VerifyInput): DayResult {
     const silent = !reporting.has(canonFleet(log?.fleet_no || p.fleet_no))
     let status: CheckStatus
     let note = ''
-    const seen = (x: typeof runs[number]) => `left ${x.r.from} ${siteHM(x.r.depart, off)}, reached ${x.r.to} ${siteHM(x.r.arrive, off)}`
-    if (ran) {
+    const seen = (x: typeof runs[number]) => `left ${x.r.from} ${siteHM(x.r.depart, off)}, ${stopsText(x.r.stops, off)}reached ${x.r.to} ${siteHM(x.r.arrive, off)}`
+    const twin = sameAs.get(p.id)
+    if (twin) {
+      status = 'same_trip'
+      note = `the same trip as the ${twin.departure_time} one: ${p.fleet_no} made one run, not two`
+    } else if (ran) {
       status = log ? (log.auto ? 'auto_logged' : 'confirmed') : due ? 'ran_not_logged' : 'pending'
       note = seen(ran) + (!log && due ? ` — not logged within ${grace / 60} h` : '')
     } else if (other) {
@@ -468,7 +528,7 @@ export function reconcileDay(input: VerifyInput): DayResult {
       id: `${date}|logged|${l.id}`, kind: 'logged', plan_trip_id: '', allocation_id: l.id,
       fleet_no: l.fleet_no, trip_type: l.trip_type, planned_time: l.departure_time, route: l.location,
       status: hit ? (l.auto ? 'auto_logged' : 'confirmed') : !checkable(l.trip_type, l.departure_time, town) ? 'no_rule' : silent ? 'no_tracker' : 'logged_not_seen', detected: hit ? hit.r : null, rule_id: hit?.r.rule_id ?? '', due: true,
-      note: hit ? `left ${hit.r.from} ${siteHM(hit.r.depart, off)}, reached ${hit.r.to} ${siteHM(hit.r.arrive, off)} (unplanned run)` : !checkable(l.trip_type, l.departure_time, town) ? 'no Geotab rule covers this trip yet' : silent ? `${l.fleet_no} sent no GPS` : 'logged, but Geotab saw no matching run',
+      note: hit ? `left ${hit.r.from} ${siteHM(hit.r.depart, off)}, ${stopsText(hit.r.stops, off)}reached ${hit.r.to} ${siteHM(hit.r.arrive, off)} (unplanned run)` : !checkable(l.trip_type, l.departure_time, town) ? 'no Geotab rule covers this trip yet' : silent ? `${l.fleet_no} sent no GPS` : 'logged, but Geotab saw no matching run',
     })
   }
 
@@ -499,5 +559,6 @@ export const STATUS_LABEL: Record<CheckStatus, string> = {
   no_tracker: 'No GPS',
   no_rule: 'No rule yet',
   pending: 'Waiting',
+  same_trip: 'Same trip twice',
   dismissed: 'Not a trip',
 }

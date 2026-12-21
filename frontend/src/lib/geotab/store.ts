@@ -23,11 +23,11 @@ export interface TripRule extends Audit {
   from_place: string; from_areas: string[]; to_places: string[]; to_areas: string[]
   window_from: string; window_to: string; active: boolean; notes: string
 }
-export type CheckStatus = 'confirmed' | 'auto_logged' | 'ran_not_logged' | 'logged_not_seen' | 'not_run' | 'other_bus' | 'unplanned_run' | 'no_tracker' | 'no_rule' | 'pending' | 'dismissed'
+export type CheckStatus = 'confirmed' | 'auto_logged' | 'ran_not_logged' | 'logged_not_seen' | 'not_run' | 'other_bus' | 'unplanned_run' | 'no_tracker' | 'no_rule' | 'pending' | 'same_trip' | 'dismissed'
 export interface TripCheck extends Audit {
   id: string; branch: BranchCode; date: string; kind: 'plan' | 'logged' | 'geotab'
   plan_trip_id: string; allocation_id: string; fleet_no: string; trip_type: string; planned_time: string; route: string
-  status: CheckStatus; detected: { fleet: string; depart: string; arrive: string; from: string; to: string; rule_id: string; rule_name: string } | null
+  status: CheckStatus; detected: { fleet: string; depart: string; arrive: string; from: string; to: string; rule_id: string; rule_name: string; stops?: { place: string; arrive: string; leave: string }[] } | null
   rule_id: string; note: string; checked_at: string
 }
 
@@ -43,6 +43,7 @@ export const STATUS_META: Record<CheckStatus, { label: string; tone: StatusTone 
   no_tracker: { label: 'No GPS', tone: 'neutral' },
   no_rule: { label: 'No rule yet', tone: 'neutral' },
   pending: { label: 'Waiting', tone: 'neutral' },
+  same_trip: { label: 'Same trip twice', tone: 'warn' },
   dismissed: { label: 'Not a trip', tone: 'neutral' },
 }
 
@@ -117,6 +118,10 @@ export function siteHM(iso: string, withSeconds = false): string {
   const p = (n: number) => String(n).padStart(2, '0')
   return `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}${withSeconds ? `:${p(d.getUTCSeconds())}` : ''}`
 }
+
+/** "stopped at Kalumbila Housing 16:37–16:39, " for a run that called somewhere on the way; '' otherwise. */
+export const stopsLine = (d: NonNullable<TripCheck['detected']>, withSeconds = false) =>
+  (d.stops ?? []).map((s) => `stopped at ${s.place} ${siteHM(s.arrive, withSeconds)}–${siteHM(s.leave, withSeconds)}, `).join('')
 
 /** Ask the server to check now (otherwise it runs every 30 minutes). */
 export async function runTripCheck(date: string): Promise<{ ok: boolean; message: string }> {

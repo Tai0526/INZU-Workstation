@@ -29,7 +29,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { GeotabClient, allDevicesByFleet, gpsOf, opDayWindow, zonesOf } from '../_shared/geotab.ts'
 import {
-  buildScope, canonFleet, detectRuns, extendThroughGate, movementsOf, shownName, strictRules, siteDate, siteHM, siteMinutes, reconcileDay, visitsOf,
+  buildScope, canonFleet, detectRuns, extendThroughGate, joinStopOvers, movementsOf, shownName, strictRules, siteDate, siteHM, siteMinutes, stopsText, reconcileDay, visitsOf,
   type Check, type DetectedRun, type LoggedRun, type PlanTrip, type PlaceDef, type Rule,
 } from '../_shared/tripCheck.ts'
 
@@ -149,7 +149,7 @@ Deno.serve(async (req: Request) => {
             }
             if (pts.length > 1) reporting.add(f)
             const name = vehByFleet.get(f)?.fleet_no ?? f
-            const moves = movementsOf(name, visitsOf(pts, scope, 10, name))
+            const moves = joinStopOvers(movementsOf(name, visitsOf(pts, scope, 10, name)))
             const runs = detectRuns(moves, excluded.has(f) ? strictRules(rules) : rules, OFFSET)
             detected.push(...extendThroughGate(runs, moves, placeDefs))
           }))
@@ -196,7 +196,7 @@ Deno.serve(async (req: Request) => {
           const veh = vehByFleet.get(canonFleet(busName))
           const time = siteHM(d.depart, OFFSET)
           const fromName = shownName(d.from, placeDefs), toName = shownName(d.to, placeDefs)
-          const seen = `left ${fromName} ${time}, reached ${toName} ${siteHM(d.arrive, OFFSET)}`
+          const seen = `left ${fromName} ${time}, ${stopsText(d.stops, OFFSET)}reached ${toName} ${siteHM(d.arrive, OFFSET)}`
           const id = p ? `AL-auto-${p.id}` : `AL-auto-${date}-${canonFleet(d.fleet)}-${time.replace(':', '')}`
           const notes = p
             ? (c.status === 'other_bus'
@@ -246,7 +246,7 @@ Deno.serve(async (req: Request) => {
           branch, date, buses: todo.length, reporting: reporting.size, runs: detected.length, autoLogged, linked: linked.length, duplicatesRemoved: superseded.length, tally,
           ...(dry ? {
             dry: true, linkedRuns: linked, superseded,
-            detected: detected.map((d) => `${siteHM(d.depart, OFFSET)} ${d.fleet} ${d.trip_type} ${d.from} → ${d.to} [${d.rule_name}]`).sort(),
+            detected: detected.map((d) => `${siteHM(d.depart, OFFSET)} ${d.fleet} ${d.trip_type} ${d.from} → ${(d.stops ?? []).map((s) => `(${s.place} ${siteHM(s.arrive, OFFSET)}) `).join('')}${d.to} [${d.rule_name}]`).sort(),
             plan: rows.filter((r) => r.kind === 'plan').map((r) => `${r.planned_time} ${r.fleet_no} ${r.trip_type} ${r.route}: ${r.status}`).sort(),
           } : {}),
         })

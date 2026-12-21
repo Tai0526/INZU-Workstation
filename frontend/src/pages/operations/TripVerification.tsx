@@ -129,7 +129,7 @@ function Results({ branch, branchLabel, canRun }: { branch: BranchCode; branchLa
                     <td className="px-4 py-2.5 text-navy">{c.route}</td>
                     <td className="px-4 py-2.5"><StatusPill status={c.status} /></td>
                     <td className="px-4 py-2.5 text-xs text-status-neutral">
-                      {c.detected ? <span className="inline-flex items-center gap-1 text-navy">{c.detected.fleet}: {c.detected.from} {hm(c.detected.depart)} <ArrowRight size={11} /> {c.detected.to} {hm(c.detected.arrive)}</span> : null}
+                      {c.detected ? <span className="inline-flex items-center gap-1 text-navy">{c.detected.fleet}: {c.detected.from} {hm(c.detected.depart)} <ArrowRight size={11} /> {c.detected.stops?.map((s) => <span key={s.arrive} className="inline-flex items-center gap-1 text-status-neutral">{s.place} {hm(s.arrive)} <ArrowRight size={11} /></span>)}{c.detected.to} {hm(c.detected.arrive)}</span> : null}
                       {c.note && <div>{c.note}</div>}
                     </td>
                   </tr>

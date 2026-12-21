@@ -2,7 +2,7 @@ import ExcelJS from 'exceljs'
 import type { Allocation, DailyPlanTrip, TripType } from './types'
 import { DEFAULT_TO_LOCATION } from './types'
 import { runsByPlan } from './logRuns'
-import { siteHM, STATUS_META, type TripCheck } from '@/lib/geotab/store'
+import { siteHM, stopsLine, STATUS_META, type TripCheck } from '@/lib/geotab/store'
 import { esc, type ReportInput } from '@/lib/reports/exporter'
 import type { PdfTable } from '@/lib/reports/pdfDoc'
 
@@ -93,7 +93,10 @@ export function buildStory(opts: { plan: DailyPlanTrip[]; runs: Allocation[]; li
     const ran = !!a || !!det
 
     let timing = tm.label, tone = tm.tone, story: string
-    if (!ran) {
+    if (status === 'same_trip') {
+      timing = 'Same trip'; tone = 'none'
+      story = `Planned twice: ${c?.note || 'the same trip as another planned one'}. Not counted.`
+    } else if (!ran) {
       timing = status === 'not_run' ? 'Not run' : status === 'other_bus' ? 'Other bus' : 'Not yet'
       tone = status === 'not_run' ? 'bad' : 'none'
       story = status === 'not_run' ? `Planned for ${t.fleet_no} at ${t.departure_time}, but Geotab saw no departure — not run.`
@@ -102,7 +105,7 @@ export function buildStory(opts: { plan: DailyPlanTrip[]; runs: Allocation[]; li
             : `Planned for ${t.fleet_no} at ${t.departure_time}; not logged yet.`
     } else {
       const who = bus && canon(bus) !== canon(t.fleet_no) ? `${bus} ran it in place of ${t.fleet_no}` : `${bus || t.fleet_no} ran it`
-      const move = det ? `left ${det.from} at ${siteHM(det.depart)}, reached ${det.to} at ${siteHM(det.arrive)}` : typed ? `logged as leaving at ${typed}` : ''
+      const move = det ? `left ${det.from} at ${siteHM(det.depart)}, ${stopsLine(det)}reached ${det.to} at ${siteHM(det.arrive)}` : typed ? `logged as leaving at ${typed}` : ''
       story = sentence(`${who}${move ? `: ${move}` : ''}${tm.phrase ? `, ${tm.phrase}${typed ? ' by the logged time' : ''}` : ''}`, paxPhrase(a), logPhrase(a))
       if (typed && timing) timing += ' (logged)'
     }
@@ -121,7 +124,7 @@ export function buildStory(opts: { plan: DailyPlanTrip[]; runs: Allocation[]; li
     const det = rc?.detected ?? null
     const left = a.moved_time || (det ? siteHM(det.depart) : (isAuto(a) ? a.departure_time : ''))
     const [from, to] = splitRoute(a.location, a.trip_type)
-    const move = det ? `left ${det.from} at ${siteHM(det.depart)}, reached ${det.to} at ${siteHM(det.arrive)}` : `left ${from} at ${left || a.departure_time}`
+    const move = det ? `left ${det.from} at ${siteHM(det.depart)}, ${stopsLine(det)}reached ${det.to} at ${siteHM(det.arrive)}` : `left ${from} at ${left || a.departure_time}`
     rows.push({
       type: a.trip_type, planned: '', plannedBus: '', bus: a.fleet_no, driver: a.driver_name || '', reg: a.reg_no || '', from, to,
       left: left || '', arrived: det ? siteHM(det.arrive) : '', timing: 'Unplanned', tone: 'none', pax: a.passengers ?? null,
@@ -143,7 +146,8 @@ export function buildStory(opts: { plan: DailyPlanTrip[]; runs: Allocation[]; li
   }
 
   rows.sort((x, y) => (x.planned || x.left).localeCompare(y.planned || y.left) || x.bus.localeCompare(y.bus))
-  const p = rows.filter((r) => r.planned)
+  const real = rows.filter((r) => r.timing !== 'Same trip') // a trip planned twice counts once
+  const p = real.filter((r) => r.planned)
   const summary: StorySummary = {
     planned: p.length,
     ran: p.filter((r) => r.bus).length,
@@ -152,8 +156,8 @@ export function buildStory(opts: { plan: DailyPlanTrip[]; runs: Allocation[]; li
     late: p.filter((r) => r.tone === 'late').length,
     notRun: p.filter((r) => r.timing === 'Not run').length,
     waiting: p.filter((r) => !r.bus && r.timing !== 'Not run').length,
-    unplanned: rows.length - p.length,
-    pax: rows.reduce((s, r) => s + (r.pax ?? 0), 0),
+    unplanned: real.length - p.length,
+    pax: real.reduce((s, r) => s + (r.pax ?? 0), 0),
   }
   return { rows, summary }
 }

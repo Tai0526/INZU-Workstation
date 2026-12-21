@@ -13,6 +13,7 @@ import { useDrivers } from '@/lib/drivers/store'
 import { useDailyPlan, useWeeklyAssign } from '@/lib/operations/store'
 import SearchableSelect from '@/components/ui/SearchableSelect'
 import { currentWeek } from '@/lib/operations/planSync'
+import { plannedTwice } from '@/lib/operations/logRuns'
 import { useLocations } from '@/lib/operations/locations'
 import { DEFAULT_TO_LOCATION, TRIP_LABEL, type TripType } from '@/lib/operations/types'
 import {
@@ -105,6 +106,7 @@ export default function MasterPlan() {
         add(a.k, `Bus twice at ${a.departure_time}`); add(b.k, `Bus twice at ${b.departure_time}`)
       }
     }
+    for (const [k, other] of plannedTwice(real, (r) => r.k, (a, b) => a.days.some((d) => b.days.includes(d)))) add(k, `Same trip as ${other}?`)
     return m
   }, [draft])
   const visible = draft.filter((r) => {
@@ -157,7 +159,7 @@ export default function MasterPlan() {
         <StatTile label="Needs attention" value={attentionCount} tone={attentionCount ? 'warning' : 'neutral'} onClick={() => setShow(show === 'attention' ? 'all' : 'attention')} active={show === 'attention'} />
       </div>
       {attentionCount > 0 && show !== 'attention' && (
-        <AttentionStrip count={attentionCount} hint="rows missing a bus, place or days, or a bus booked twice at the same time"
+        <AttentionStrip count={attentionCount} hint="rows missing a bus, place or days, a bus booked twice at the same time, or one trip entered twice"
           action={<button onClick={() => setShow('attention')} className="text-xs font-semibold text-brand hover:underline">Show them</button>} />
       )}
 

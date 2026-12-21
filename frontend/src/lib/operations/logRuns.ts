@@ -33,6 +33,21 @@ function townMatcher(places: GeoPlace[]) {
   return (a: string, b: string) => a === b || !a || !b || [...(means.get(a) ?? [])].some((x) => means.get(b)?.has(x))
 }
 
+const SAME_TRIP = 30
+/** Planned trips that look like one trip entered twice: same bus, driver, type and route within 30 min. Key → the other's time. */
+export function plannedTwice<T extends { fleet_no: string; driver_name: string; trip_type: TripType; from_location: string; to_location: string; departure_time: string }>(
+  trips: T[], keyOf: (t: T) => string, together: (a: T, b: T) => boolean = () => true): Map<string, string> {
+  const out = new Map<string, string>()
+  const town = (t: T) => townOf(t.trip_type, `${t.from_location} → ${t.to_location}`)
+  trips.forEach((a, i) => trips.slice(i + 1).forEach((b) => {
+    if (!a.fleet_no || canonFleet(a.fleet_no) !== canonFleet(b.fleet_no) || a.trip_type !== b.trip_type || town(a) !== town(b) || !together(a, b)) return
+    if (a.driver_name && b.driver_name && a.driver_name !== b.driver_name) return
+    const d = gap(a.departure_time, b.departure_time)
+    if (d > 0 && d <= SAME_TRIP) { out.set(keyOf(a), b.departure_time); out.set(keyOf(b), a.departure_time) }
+  }))
+  return out
+}
+
 /** The living plan trip a run is tied to: the shared link list first, else the run's own column. */
 export function planOf(a: Allocation, links: Record<string, string>, planIds: Set<string>): string {
   if (planIds.has(links[a.id])) return links[a.id]

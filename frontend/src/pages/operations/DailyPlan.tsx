@@ -11,6 +11,7 @@ import Button from '@/components/ui/Button'
 import { useVehicles } from '@/lib/fleet/store'
 import { useDrivers } from '@/lib/drivers/store'
 import { useDailyPlan, dailyPlanStore } from '@/lib/operations/store'
+import { plannedTwice } from '@/lib/operations/logRuns'
 import { useLocations, locationsStore } from '@/lib/operations/locations'
 import { DEFAULT_TO_LOCATION, TRIP_LABEL, type DailyPlanInput, type DailyPlanTrip, type TripType } from '@/lib/operations/types'
 import { exportDailyPlan } from '@/lib/operations/excel'
@@ -137,6 +138,7 @@ export default function DailyPlan() {
     }
     clash((t) => (t.fleet_no && t.departure_time ? `${t.fleet_no}|${t.departure_time}` : ''), 'Bus')
     clash((t) => (t.driver_name && t.departure_time ? `${t.driver_name}|${t.departure_time}` : ''), 'Driver')
+    for (const [id, other] of plannedTwice(trips, (t) => t.id)) add(id, `Same trip as ${other}?`)
     for (const t of trips) { if (!t.driver_name) add(t.id, 'No driver'); if (!t.departure_time) add(t.id, 'No time') }
     return m
   }, [trips])
@@ -171,6 +173,7 @@ export default function DailyPlan() {
     return [
       n('Bus twice') && `${n('Bus twice')} trips share a bus at the same time`,
       n('Driver twice') && `${n('Driver twice')} trips share a driver at the same time`,
+      n('Same trip') && `${n('Same trip')} look like one trip planned twice`,
       n('No driver') && `${n('No driver')} without a driver`,
       n('No time') && `${n('No time')} without a time`,
     ].filter(Boolean).join(' · ') || (all.length ? 'check the highlighted trips' : '')

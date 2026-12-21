@@ -12,9 +12,9 @@ import Button from '@/components/ui/Button'
 import SearchableSelect from '@/components/ui/SearchableSelect'
 import { useVehicles } from '@/lib/fleet/store'
 import { useDrivers } from '@/lib/drivers/store'
-import { useAllocations, allocationsStore, useDailyPlan, useAllocPlanLinks, allocPlanLinks } from '@/lib/operations/store'
+import { useAllocations, allocationsStore, useDailyPlan, useAllocPlanLinks, allocPlanLinks, dailyPlanStore } from '@/lib/operations/store'
 import { duplicatesOf, planOf, runsByPlan, saveRuns, saveSummary } from '@/lib/operations/logRuns'
-import { useTripChecks, useGeoPlaces, dismissCheck, siteHM, type GeoPlace, type TripCheck } from '@/lib/geotab/store'
+import { useTripChecks, useGeoPlaces, dismissCheck, siteHM, stopsLine, type GeoPlace, type TripCheck } from '@/lib/geotab/store'
 import StatusPill from '@/components/geotab/StatusPill'
 import BusTripCounts from '@/components/ops/BusTripCounts'
 import { ExportMenu, PERIODS, localToday, periodOf, shiftDate, toMin } from '@/components/ops/kit'
@@ -57,7 +57,7 @@ type RunModalState = { open: boolean; editing: Allocation | null; prefill?: Allo
 /** What Geotab saw, as "INZ 226 left Main Mine Gate 06:12:31, reached Kisasa 06:48:05". */
 function seenLine(c: TripCheck) {
   const d = c.detected!
-  return `${d.fleet} left ${d.from} ${siteHM(d.depart, true)}, reached ${d.to} ${siteHM(d.arrive, true)}`
+  return `${d.fleet} left ${d.from} ${siteHM(d.depart, true)}, ${stopsLine(d)}reached ${d.to} ${siteHM(d.arrive, true)}`
 }
 /** When the bus actually moved: the time stored on the run, else what Geotab saw. */
 const movedOf = (run?: Allocation, check?: TripCheck) => run?.moved_time || (check?.detected ? siteHM(check.detected.depart) : '')
@@ -169,7 +169,9 @@ export default function BusAllocation() {
   const story = () => buildStory({ plan: dayPlan, runs: dayRuns, links, checks: dayChecks })
   const pendingPlan = dayPlan.filter((t) => !actualByPlan.has(t.id))
   const loggedPlan = dayPlan.filter((t) => actualByPlan.has(t.id))
-  const totalPax = dayRuns.reduce((s, r) => s + (r.passengers ?? 0), 0)
+  // A trip planned (and logged) twice carries the same passengers twice: count them once.
+  const repeatRuns = new Set(dayPlan.filter((t) => planCheck.get(t.id)?.status === 'same_trip').map((t) => actualByPlan.get(t.id)?.id))
+  const totalPax = dayRuns.reduce((s, r) => s + (repeatRuns.has(r.id) ? 0 : r.passengers ?? 0), 0)
   const loggedCount = loggedPlan.length
   const missingCount = pendingPlan.length
 
@@ -199,8 +201,8 @@ export default function BusAllocation() {
       const ranWaiting = check?.status === 'pending' && !!check.detected
       const late = !actual && !ranWaiting && !!t.departure_time && nowMin > toMin(t.departure_time) + LATE_AFTER_MIN
       const attention = actual
-        ? actual.source === 'auto' || check?.status === 'logged_not_seen'
-        : late || ranWaiting || ['not_run', 'other_bus', 'ran_not_logged'].includes(check?.status ?? '')
+        ? actual.source === 'auto' || check?.status === 'logged_not_seen' || check?.status === 'same_trip'
+        : late || ranWaiting || ['not_run', 'other_bus', 'ran_not_logged', 'same_trip'].includes(check?.status ?? '')
       out.push({ kind: 'plan', key: t.id, trip: t, actual, check, time: t.departure_time, type: t.trip_type, late, attention,
         verified: check?.status === 'confirmed', group: actual ? 'logged' : 'tolog',
         text: txt(t.fleet_no, t.driver_name, t.from_location, t.to_location, actual?.fleet_no, actual?.driver_name, actual?.notes) })
@@ -467,6 +469,11 @@ function PlanCard({ trip, actual, check, late, next, canPlan, isAdmin, branch, d
     setShowChange(!!(busChanged || driverChanged))
     setOpen(true)
   }
+  function removeRepeat() {
+    if (!confirm(`Remove the ${trip.departure_time} ${trip.fleet_no} trip from the plan${actual ? `, and its logged run (${actual.passengers ?? 'no'} passengers)` : ''}? The other copy of this trip stays.`)) return
+    if (actual) allocationsStore.remove(actual.id)
+    dailyPlanStore.remove(trip.id)
+  }
   function save() {
     const veh = vehicles.find((v) => v.fleet_no === fleet.trim())
     const payload = {
@@ -509,6 +516,14 @@ function PlanCard({ trip, actual, check, late, next, canPlan, isAdmin, branch, d
       <div className="mt-0.5 text-xs text-status-neutral">{trip.from_location || '—'} → {trip.to_location || '—'}</div>
       {!actual && check?.detected && <div className="mt-1"><PlannedMoved planned={trip.departure_time} moved={movedOf(undefined, check)} /></div>}
       {detail && <GeotabDetail check={check} />}
+      {check?.status === 'same_trip' && (
+        <div className="mt-1.5 text-xs text-[#8a6d10]">
+          This is {check.note}.
+          {canPlan && (!actual || isAuto(actual) || isAdmin)
+            ? <button onClick={removeRepeat} className="ml-1.5 font-semibold text-status-critical hover:underline"><Trash2 size={11} className="mr-0.5 inline" />Remove this copy</button>
+            : canPlan && <span> Ask an administrator to remove this copy.</span>}
+        </div>
+      )}
 
       {actual && !open && (
         <div className="mt-2 space-y-1.5 border-t border-black/5 pt-2">

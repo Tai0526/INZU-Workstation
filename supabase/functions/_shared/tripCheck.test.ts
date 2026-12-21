@@ -3,7 +3,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  buildScope, visitsOf, movementsOf, detectRuns, verifyDay, canonFleet, inWindow, extendThroughGate, strictRules, reconcileDay,
+  buildScope, visitsOf, movementsOf, detectRuns, verifyDay, canonFleet, inWindow, extendThroughGate, strictRules, reconcileDay, joinStopOvers,
   type GeotabZone, type Area, type PlaceDef, type Rule, type GpsPt, type PlanTrip, type LoggedRun,
 } from './tripCheck.ts'
 
@@ -311,4 +311,38 @@ test('two real unplanned runs by one bus are both kept', () => {
 test('a trip logged before it is due waits for Geotab instead of "not seen"', () => {
   const at2 = (hm: string) => reconcileDay({ date: '2026-12-21', nowIso: at(hm), plan: [trip('P', 'INZ 122', '12:30')], logged: [byHand('M', 'INZ 122', '12:30', 'Pineapple', 'P')], detected: [], reporting: new Set(['INZ122']) }).checks[0].status
   assert.equal(at2('11:00'), 'pending'); assert.equal(at2('14:00'), 'logged_not_seen')
+})
+
+// ── A stop on the way (INZ 139: gate → Kalumbila Housing → Pineapple) ──
+const leg = (from: string, to: string, depart: string, arrive: string) => ({ fleet: 'INZ 139', from, to, depart: at(depart), arrive: at(arrive), fromAreas: [from], toAreas: [to] })
+test('gate → Housing → Pineapple is one run to Pineapple with a stop, both ways', () => {
+  const [m, ...rest] = joinStopOvers([leg('Main Mine Gate', 'Kalumbila Housing', '16:32', '16:37'), leg('Kalumbila Housing', 'Pineapple', '16:39', '16:46')])
+  assert.equal(rest.length, 0)
+  assert.deepEqual([m.from, m.to, m.depart, m.arrive, m.toAreas], ['Main Mine Gate', 'Pineapple', at('16:32'), at('16:46'), ['Pineapple']])
+  assert.deepEqual(m.stops, [{ place: 'Kalumbila Housing', arrive: at('16:37'), leave: at('16:39') }])
+  const back = joinStopOvers([leg('Pineapple', 'Kalumbila Housing', '17:00', '17:05'), leg('Kalumbila Housing', 'Main Mine Gate', '17:07', '17:14')])
+  assert.deepEqual(back.map((x) => [x.from, x.to]), [['Pineapple', 'Main Mine Gate']])
+})
+test('a long wait, a different end, or a loop back is not joined', () => {
+  assert.equal(joinStopOvers([leg('Main Mine Gate', 'Kalumbila Housing', '16:32', '16:37'), leg('Kalumbila Housing', 'Pineapple', '17:30', '17:36')]).length, 2)
+  assert.equal(joinStopOvers([leg('Main Mine Gate', 'Kalumbila Housing', '16:32', '16:37'), leg('Kalumbila Housing', 'Kisasa', '16:39', '17:10')]).length, 2)
+  assert.equal(joinStopOvers([leg('Pineapple', 'Kalumbila Housing', '16:32', '16:37'), leg('Kalumbila Housing', 'Pineapple', '16:39', '16:45')]).length, 2)
+})
+
+// ── The same trip planned twice (INZ 220 to Kisasa, 17:30 and 17:50) ──
+const twice = (nowHM: string, det: ReturnType<typeof seen>[], logged: LoggedRun[] = [], driver2 = 'Joseph') => reconcileDay({
+  date: '2026-12-21', nowIso: at(nowHM), logged, detected: det, reporting: new Set(['INZ220']),
+  plan: [{ ...trip('A', 'INZ 220', '17:30', 'Kisasa'), driver_name: 'Joseph' }, { ...trip('B', 'INZ 220', '17:50', 'Kisasa'), driver_name: driver2 }] })
+const st2 = (r: ReturnType<typeof twice>) => r.checks.map((c) => [c.plan_trip_id, c.status])
+test('one departure for a trip planned twice goes to the nearer time; the other is the same trip', () => {
+  const logs = [byHand('L1', 'INZ 220', '18:09', 'Kisasa', 'A'), byHand('L2', 'INZ 220', '18:00', 'Kisasa', 'B')]
+  assert.deepEqual(st2(twice('21:30', [seen('INZ 220', '18:03', 'Kisasa')], logs)), [['A', 'same_trip'], ['B', 'confirmed']])
+  assert.deepEqual(twice('21:30', [seen('INZ 220', '18:03', 'Kisasa')], logs).superseded, [])
+})
+test('two departures, or two drivers, are two trips', () => {
+  assert.ok(!st2(twice('21:30', [seen('INZ 220', '17:31', 'Kisasa'), seen('INZ 220', '18:03', 'Kisasa')])).some(([, s]) => s === 'same_trip'))
+  assert.ok(!st2(twice('21:30', [seen('INZ 220', '18:03', 'Kisasa')], [], 'Albert')).some(([, s]) => s === 'same_trip'))
+})
+test('the second one is not called the same trip while it could still run', () => {
+  assert.ok(!st2(twice('18:10', [seen('INZ 220', '17:33', 'Kisasa')])).some(([, s]) => s === 'same_trip'))
 })
