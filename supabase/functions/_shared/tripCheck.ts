@@ -43,7 +43,11 @@ export interface GpsPt { dateTime: string; latitude: number; longitude: number; 
 /** A planned Daily Plan trip. */
 export interface PlanTrip { id: string; fleet_no: string; trip_type: TripType; from_location: string; to_location: string; departure_time: string }
 /** A run someone logged in Bus Allocation. plan_trip_id = the plan it fulfils, if linked. */
-export interface LoggedRun { id: string; fleet_no: string; trip_type: TripType; location: string; departure_time: string; plan_trip_id?: string; auto?: boolean }
+export interface LoggedRun { id: string; fleet_no: string; trip_type: TripType; location: string; departure_time: string; plan_trip_id?: string
+  /** The system logged it (a person may have corrected it since). */
+  auto?: boolean
+  /** The system logged it and nobody has touched it: it gives way to a person's log of the same run. */
+  untouched?: boolean }
 
 // ── Outputs ─────────────────────────────────────────────────────────────────
 export interface Visit { place: string; enter: string; leave: string; stopped: boolean; areas: string[] }
@@ -287,8 +291,23 @@ export const shownName = (place: string, places: PlaceDef[] = []) => places.find
 /** Which township a trip serves: where a pickup starts, where a knock-off ends. */
 const townOf = (type: TripType | '', from: string, to: string) => (type === 'pickup' ? from : to).trim().toLowerCase()
 const splitRoute = (loc: string) => (loc || '').split('→').map((s) => s.trim())
+/** The township of a logged run. Uploaded sheets may give just the one place. */
+const townOfLog = (l: LoggedRun) => { const [a = '', b = ''] = splitRoute(l.location); return b ? townOf(l.trip_type, a, b) : a.toLowerCase() }
 
-export function verifyDay(input: VerifyInput): Check[] {
+/** How near (minutes) an unlinked log must be to a planned time, or to the time Geotab saw the bus leave, to be that trip. */
+const LOG_NEAR_PLAN = 60, LOG_NEAR_RUN = 30
+
+export interface DayResult {
+  checks: Check[]
+  /** Logged runs that turned out to be a planned trip logged without its link (Add run, Add many, Upload). */
+  linked: { allocation_id: string; plan_trip_id: string }[]
+  /** Untouched auto-logged runs that repeat a run already logged: safe to remove. */
+  superseded: string[]
+}
+
+export const verifyDay = (input: VerifyInput): Check[] => reconcileDay(input).checks
+
+export function reconcileDay(input: VerifyInput): DayResult {
   const { date, plan, logged, detected, reporting } = input
   const grace = (input.graceHours ?? 3) * 60
   const tol = input.toleranceMinutes ?? 90
@@ -316,8 +335,18 @@ export function verifyDay(input: VerifyInput): Check[] {
   const nearest = (pred: (x: typeof runs[number]) => boolean, at: number, within = tol) =>
     runs.filter((x) => !x.claimed && pred(x) && Math.abs(x.min - at) <= within).sort((a, b) => Math.abs(a.min - at) - Math.abs(b.min - at))[0]
 
+  const planIds = new Set(plan.map((p) => p.id))
+  const superseded = new Set<string>()
+  const linked = new Map<string, string>() // allocation id → plan trip id, worked out here
   const loggedFor = new Map<string, LoggedRun>()
-  for (const l of logged) if (l.plan_trip_id) loggedFor.set(l.plan_trip_id, l)
+  const loose: LoggedRun[] = [] // logged runs with no (living) plan link
+  for (const l of logged) {
+    if (!l.plan_trip_id || !planIds.has(l.plan_trip_id)) { loose.push(l); continue }
+    const first = loggedFor.get(l.plan_trip_id)
+    if (!first) loggedFor.set(l.plan_trip_id, l)
+    else if (l.untouched) superseded.add(l.id)
+    else if (first.untouched) { superseded.add(first.id); loggedFor.set(l.plan_trip_id, l) }
+  }
 
   // Planned trips, earliest first so each claims its own run before a later one can.
   const planSorted = [...plan].sort((a, b) => (a.departure_time || '').localeCompare(b.departure_time || ''))
@@ -332,6 +361,39 @@ export function verifyDay(input: VerifyInput): Check[] {
     if (hit) hit.claimed = true
     own.set(p.id, hit)
   }
+  // People also log planned trips through Add run, Add many or Upload, which carry no
+  // link to the plan. Without this, the plan looks unlogged, so the job logs the run
+  // AGAIN and the person's own entry is left "not seen by Geotab". Pair each loose log
+  // with its planned trip: same bus, type and township, close to the planned time or to
+  // when Geotab saw the bus leave. Closest pairs first; a person's log beats an untouched
+  // auto-logged one, which is then superseded.
+  const adopt = (ran: Map<string, typeof runs[number] | undefined>, onlySeen: boolean) => {
+    const pairs: { l: LoggedRun; p: PlanTrip; cost: number }[] = []
+    for (const l of loose) {
+      if (linked.has(l.id) || !l.departure_time) continue
+      const t = toMin(l.departure_time), town = townOfLog(l)
+      for (const p of planSorted) {
+        if (p.trip_type !== l.trip_type) continue
+        const run = ran.get(p.id)
+        const bus = onlySeen ? run?.r.fleet ?? '' : loggedFor.get(p.id)?.fleet_no || p.fleet_no
+        if (!bus || canonFleet(bus) !== canonFleet(l.fleet_no)) continue
+        const pt = townOf(p.trip_type, p.from_location, p.to_location)
+        if (town && pt && ![...meaning(town)].some((x) => meaning(pt).has(x))) continue
+        const offRun = run ? Math.abs(run.min - t) : Infinity
+        const offPlan = onlySeen || !p.departure_time ? Infinity : Math.abs(toMin(p.departure_time) - t)
+        if (offRun <= LOG_NEAR_RUN || offPlan <= LOG_NEAR_PLAN) pairs.push({ l, p, cost: Math.min(offRun, offPlan) })
+      }
+    }
+    pairs.sort((a, b) => Number(!!a.l.untouched) - Number(!!b.l.untouched) || a.cost - b.cost)
+    for (const { l, p } of pairs) {
+      const has = loggedFor.get(p.id)
+      if (linked.has(l.id) || (has && (!has.untouched || l.untouched))) continue
+      if (has) superseded.add(has.id)
+      loggedFor.set(p.id, l); linked.set(l.id, p.id)
+    }
+  }
+  adopt(own, false)
+
   // Pass 2: an unlogged planned trip its bus didn't run — did another bus run that
   // route close to the planned time? Not for logged trips (the log names the bus),
   // and not when the planned bus sent no GPS — it may have run with a dead
@@ -344,6 +406,9 @@ export function verifyDay(input: VerifyInput): Check[] {
     const hit = nearest((x) => x.r.trip_type === p.trip_type && sameTown(town, townOf(x.r.trip_type, x.r.from, x.r.to)), at, swapTol)
     if (hit) { hit.claimed = true; swap.set(p.id, hit) }
   }
+  // The other bus's run may itself have been logged by hand: then that log is this trip.
+  adopt(swap, true)
+  for (const id of linked.values()) if (swap.get(id)) { own.set(id, swap.get(id)); swap.delete(id) }
 
   for (const p of planSorted) {
     const at = toMin(p.departure_time)
@@ -364,6 +429,10 @@ export function verifyDay(input: VerifyInput): Check[] {
     } else if (!checkable(p.trip_type, p.departure_time, townOf(p.trip_type, p.from_location, p.to_location))) {
       status = 'no_rule'
       note = `no Geotab rule covers ${p.trip_type === 'pickup' ? 'pickups' : 'knock-offs'} at ${p.departure_time || 'this time'} yet`
+    } else if (log && nowMin < Math.max(at, toMin(log.departure_time)) + swapTol) {
+      // Logged ahead of time, or only just: Geotab can't have the whole run yet.
+      status = 'pending'
+      note = 'logged; waiting for Geotab to see the run'
     } else if (log) {
       status = silent ? 'no_tracker' : 'logged_not_seen'
       note = silent ? `${p.fleet_no} sent no GPS, so the logged run can't be confirmed` : `logged, but Geotab saw no matching run within ${tol} min of ${p.departure_time}`
@@ -381,12 +450,16 @@ export function verifyDay(input: VerifyInput): Check[] {
     })
   }
 
-  // Logged runs with no plan: check them against what's left.
-  const planIds = new Set(plan.map((p) => p.id))
-  for (const l of logged) {
-    if (l.plan_trip_id && planIds.has(l.plan_trip_id)) continue
-    const [from, to] = splitRoute(l.location)
-    const town = townOf(l.trip_type, from ?? '', to ?? '')
+  // Logged runs with no plan: check them against what's left. People's logs claim first,
+  // so an untouched auto-logged copy of the same run is the one that gives way.
+  for (const l of [...loose].sort((a, b) => Number(!!a.untouched) - Number(!!b.untouched))) {
+    if (linked.has(l.id)) continue
+    const town = townOfLog(l)
+    if (l.untouched) {
+      const t = toMin(l.departure_time)
+      const same = (x: typeof runs[number]) => canonFleet(x.r.fleet) === canonFleet(l.fleet_no) && x.r.trip_type === l.trip_type && Math.abs(x.min - t) <= 2
+      if (runs.some((x) => x.claimed && same(x)) && !runs.some((x) => !x.claimed && same(x))) { superseded.add(l.id); continue }
+    }
     const at = toMin(l.departure_time)
     const hit = nearest((x) => canonFleet(x.r.fleet) === canonFleet(l.fleet_no) && x.r.trip_type === l.trip_type && sameTown(town, townOf(x.r.trip_type, x.r.from, x.r.to)), at)
     if (hit) hit.claimed = true
@@ -412,7 +485,7 @@ export function verifyDay(input: VerifyInput): Check[] {
       due: nowMin >= x.min + grace,
     })
   }
-  return out
+  return { checks: out, linked: [...linked].map(([allocation_id, plan_trip_id]) => ({ allocation_id, plan_trip_id })), superseded: [...superseded] }
 }
 
 export const STATUS_LABEL: Record<CheckStatus, string> = {

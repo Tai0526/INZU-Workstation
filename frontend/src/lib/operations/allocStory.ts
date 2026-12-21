@@ -1,6 +1,7 @@
 import ExcelJS from 'exceljs'
 import type { Allocation, DailyPlanTrip, TripType } from './types'
 import { DEFAULT_TO_LOCATION } from './types'
+import { runsByPlan } from './logRuns'
 import { siteHM, STATUS_META, type TripCheck } from '@/lib/geotab/store'
 import { esc, type ReportInput } from '@/lib/reports/exporter'
 import type { PdfTable } from '@/lib/reports/pdfDoc'
@@ -66,8 +67,7 @@ const splitRoute = (location: string, type: TripType): [string, string] => {
 export function buildStory(opts: { plan: DailyPlanTrip[]; runs: Allocation[]; links: Record<string, string>; checks: TripCheck[] }): { rows: StoryRow[]; summary: StorySummary } {
   const { plan, runs, links, checks } = opts
   const planIds = new Set(plan.map((t) => t.id))
-  const actualByPlan = new Map<string, Allocation>()
-  for (const a of runs) { const pid = links[a.id] ?? a.plan_trip_id; if (pid && planIds.has(pid)) actualByPlan.set(pid, a) }
+  const actualByPlan = runsByPlan(runs, links, planIds)
   const usedRuns = new Set([...actualByPlan.values()].map((a) => a.id))
   const planCheck = new Map(checks.filter((c) => c.kind === 'plan').map((c) => [c.plan_trip_id, c]))
   const runCheck = new Map(checks.filter((c) => c.kind === 'logged').map((c) => [c.allocation_id, c]))

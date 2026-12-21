@@ -12,6 +12,8 @@
 //      AUTO-LOGGED into op_allocations: source 'auto', passengers = the bus's
 //      seat capacity, linked to its plan through plan_trip_id. If a person
 //      later removes an auto-logged run it is not added again;
+//      One run gets one entry: a planned run a person logged without its plan link
+//      is tied to the plan, and an untouched auto-logged copy of it is removed;
 //   5. writes the verdicts to geo_trip_checks (one row per trip, ids stable,
 //      so rows update rather than pile up) and removes ones no longer true.
 //      An unplanned run someone marked "Not a trip" stays dismissed.
@@ -27,7 +29,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { GeotabClient, allDevicesByFleet, gpsOf, opDayWindow, zonesOf } from '../_shared/geotab.ts'
 import {
-  buildScope, canonFleet, detectRuns, extendThroughGate, movementsOf, shownName, strictRules, siteDate, siteHM, siteMinutes, verifyDay, visitsOf,
+  buildScope, canonFleet, detectRuns, extendThroughGate, movementsOf, shownName, strictRules, siteDate, siteHM, siteMinutes, reconcileDay, visitsOf,
   type Check, type DetectedRun, type LoggedRun, type PlanTrip, type PlaceDef, type Rule,
 } from '../_shared/tripCheck.ts'
 
@@ -118,9 +120,11 @@ Deno.serve(async (req: Request) => {
         if (planQ.error || allocQ.error || prevQ.error) throw new Error((planQ.error ?? allocQ.error ?? prevQ.error)!.message)
         const planRows = (planQ.data ?? []) as Row[]
         const plan = planRows as PlanTrip[]
+        const planIds = new Set(plan.map((t) => t.id))
         const logged: LoggedRun[] = ((allocQ.data ?? []) as Row[]).map((a) => ({
           id: a.id, fleet_no: a.fleet_no, trip_type: a.trip_type, location: a.location, departure_time: a.departure_time,
-          plan_trip_id: links[a.id] ?? a.plan_trip_id ?? '', auto: a.source === 'auto' || a.source === 'auto_corrected',
+          plan_trip_id: planIds.has(links[a.id]) ? links[a.id] : a.plan_trip_id ?? '',
+          auto: a.source === 'auto' || a.source === 'auto_corrected', untouched: a.source === 'auto',
         }))
         const prev = new Map<string, Row>(((prevQ.data ?? []) as Row[]).map((c) => [c.id, c]))
 
@@ -151,7 +155,21 @@ Deno.serve(async (req: Request) => {
           }))
         }
 
-        const checks = verifyDay({ date, nowIso, plan, logged, detected, reporting, utcOffset: OFFSET, rules, places: placeDefs, excluded })
+        const { checks, linked, superseded } = reconcileDay({ date, nowIso, plan, logged, detected, reporting, utcOffset: OFFSET, rules, places: placeDefs, excluded })
+
+        // ── One run, one entry ───────────────────────────────────────────
+        // Tie runs people logged without a plan link to their planned trip, then remove
+        // the system's own copies of them (only ones nobody has touched).
+        if (!dry) {
+          for (const l of linked) {
+            const { error } = await db.from('op_allocations').update({ plan_trip_id: l.plan_trip_id }).eq('id', l.allocation_id)
+            if (error) throw new Error(`Linking a logged run: ${error.message}`)
+          }
+          if (superseded.length) {
+            const { error } = await db.from('op_allocations').delete().in('id', superseded).eq('source', 'auto')
+            if (error) throw new Error(`Removing a repeated auto-logged run: ${error.message}`)
+          }
+        }
 
         // ── Auto-log runs nobody logged within 3 hours ───────────────────
         //  • planned, its own bus ran it            → logged against the plan
@@ -225,9 +243,9 @@ Deno.serve(async (req: Request) => {
         const tally: Record<string, number> = {}
         for (const r of rows) tally[r.status] = (tally[r.status] ?? 0) + 1
         summary.push({
-          branch, date, buses: todo.length, reporting: reporting.size, runs: detected.length, autoLogged, tally,
+          branch, date, buses: todo.length, reporting: reporting.size, runs: detected.length, autoLogged, linked: linked.length, duplicatesRemoved: superseded.length, tally,
           ...(dry ? {
-            dry: true,
+            dry: true, linkedRuns: linked, superseded,
             detected: detected.map((d) => `${siteHM(d.depart, OFFSET)} ${d.fleet} ${d.trip_type} ${d.from} → ${d.to} [${d.rule_name}]`).sort(),
             plan: rows.filter((r) => r.kind === 'plan').map((r) => `${r.planned_time} ${r.fleet_no} ${r.trip_type} ${r.route}: ${r.status}`).sort(),
           } : {}),

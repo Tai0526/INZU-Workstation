@@ -3,7 +3,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  buildScope, visitsOf, movementsOf, detectRuns, verifyDay, canonFleet, inWindow, extendThroughGate, strictRules,
+  buildScope, visitsOf, movementsOf, detectRuns, verifyDay, canonFleet, inWindow, extendThroughGate, strictRules, reconcileDay,
   type GeotabZone, type Area, type PlaceDef, type Rule, type GpsPt, type PlanTrip, type LoggedRun,
 } from './tripCheck.ts'
 
@@ -240,4 +240,75 @@ test('an Enterprise pickup that goes on past the gate shows it reached Enterpris
   const [pu, ko] = extendThroughGate(runs, mv, ps)
   assert.equal(pu.to, 'Enterprise Mine'); assert.equal(pu.depart, at('05:00')); assert.equal(pu.arrive, at('06:20'))
   assert.equal(ko.from, 'Enterprise Mine'); assert.equal(ko.depart, at('17:50')) // keeps its gate time (and id)
+})
+
+// ── One run, one entry (people log through Add run / Add many / Upload with no plan link) ──
+const KO = 'knockoff' as const
+const trip = (id: string, fleet_no: string, departure_time: string, to = 'Pineapple', from = 'Main Mine Gate'): PlanTrip => ({ id, fleet_no, trip_type: KO, from_location: from, to_location: to, departure_time })
+const seen = (fleet: string, hm: string, to = 'Pineapple') => ({ fleet, depart: at(hm), arrive: at('20:00'), from: 'Main Mine Gate', to, fromAreas: [], toAreas: [], trip_type: KO, rule_id: 'R', rule_name: 'Knock-off' })
+const byHand = (id: string, fleet_no: string, departure_time: string, to = 'Pineapple', plan_trip_id = ''): LoggedRun => ({ id, fleet_no, trip_type: KO, location: `Main Mine Gate → ${to}`, departure_time, plan_trip_id })
+const byJob = (id: string, fleet_no: string, departure_time: string, plan_trip_id = '', to = 'Pineapple'): LoggedRun => ({ ...byHand(id, fleet_no, departure_time, to, plan_trip_id), auto: true, untouched: true })
+const day = (plan: PlanTrip[], logged: LoggedRun[], detected: ReturnType<typeof seen>[], places?: PlaceDef[]) =>
+  reconcileDay({ date: '2026-12-21', nowIso: at('14:00'), plan, logged, detected, places, reporting: new Set(detected.map((d) => canonFleet(d.fleet))) })
+
+test('a planned run logged by hand without its link is Verified, not auto-logged again', () => {
+  const d = day([trip('P', 'INZ 120', '08:30')], [byHand('M', 'INZ 120', '08:28')], [seen('INZ 120', '08:29')])
+  assert.deepEqual(d.checks.map((c) => [c.kind, c.status, c.allocation_id]), [['plan', 'confirmed', 'M']])
+  assert.deepEqual(d.linked, [{ allocation_id: 'M', plan_trip_id: 'P' }])
+})
+
+test("a person's log replaces the untouched auto-logged copy of the same planned run", () => {
+  const d = day([trip('P', 'INZ 120', '08:30')], [byHand('M', 'INZ 120', '08:28'), byJob('AL', 'INZ 120', '08:30', 'P')], [seen('INZ 120', '08:29')])
+  assert.deepEqual(d.superseded, ['AL'])
+  assert.deepEqual(d.checks.map((c) => [c.status, c.allocation_id]), [['confirmed', 'M']])
+})
+
+test('an auto-logged run a person has corrected is never removed', () => {
+  const d = day([trip('P', 'INZ 120', '08:30')], [byHand('M', 'INZ 120', '08:28'), { ...byJob('AL', 'INZ 120', '08:30', 'P'), untouched: false }], [seen('INZ 120', '08:29')])
+  assert.deepEqual(d.superseded, []); assert.deepEqual(d.linked, [])
+})
+
+test('two trips by one bus each pair with their own planned trip', () => {
+  const d = day([trip('P1', 'INZ 135', '06:10'), trip('P2', 'INZ 135', '07:10')], [byHand('B', 'INZ 135', '07:18'), byHand('A', 'INZ 135', '06:10')], [seen('INZ 135', '06:11'), seen('INZ 135', '07:17')])
+  assert.deepEqual(d.checks.map((c) => [c.plan_trip_id, c.allocation_id, c.status]), [['P1', 'A', 'confirmed'], ['P2', 'B', 'confirmed']])
+})
+
+test('an early run logged at the time it really left still finds its planned trip', () => {
+  const places: PlaceDef[] = [{ place: 'Enterprise Resettlement', kind: 'residential', zones: [], aliases: ['Resettlement', 'Resettlement-Housing'] }]
+  const d = day([trip('P', 'INZ 121', '07:30', 'Resettlement-Housing', 'Enterprise')], [byHand('M', 'INZ 121', '06:50', 'Resettlement')], [seen('INZ 121', '06:53', 'Enterprise Resettlement')], places)
+  assert.deepEqual(d.checks.map((c) => [c.status, c.allocation_id]), [['confirmed', 'M']])
+})
+
+test('a different town, type or far-off time stays an unplanned run', () => {
+  const far = day([trip('P', 'INZ 120', '08:30')], [byHand('M', 'INZ 120', '06:30'), byHand('K', 'INZ 120', '08:30', 'Kisasa')], [seen('INZ 120', '08:29')])
+  assert.deepEqual(far.linked, [])
+})
+
+test('an unplanned run logged by the system and then by a person keeps only the person\'s', () => {
+  const d = day([], [byJob('AL', 'INZ 132', '12:35'), byHand('M', 'INZ 132', '12:30')], [seen('INZ 132', '12:35')])
+  assert.deepEqual(d.superseded, ['AL'])
+  assert.deepEqual(d.checks.map((c) => [c.status, c.allocation_id]), [['confirmed', 'M']])
+})
+
+test('a run auto-logged as unplanned, then again against a plan added later, keeps the planned one', () => {
+  const d = day([trip('P', 'INZ 139', '06:10')], [byJob('U', 'INZ 139', '06:11'), byJob('AL', 'INZ 139', '06:10', 'P')], [seen('INZ 139', '06:11')])
+  assert.deepEqual(d.superseded, ['U'])
+  // …and when only the unplanned one exists, it becomes the planned run instead of being logged twice.
+  const e = day([trip('P', 'INZ 139', '06:10')], [byJob('U', 'INZ 139', '06:11')], [seen('INZ 139', '06:11')])
+  assert.deepEqual(e.linked, [{ allocation_id: 'U', plan_trip_id: 'P' }]); assert.deepEqual(e.superseded, [])
+})
+
+test('a swap logged by hand for the bus that really ran it is that planned trip', () => {
+  const d = reconcileDay({ date: '2026-12-21', nowIso: at('14:00'), plan: [trip('P', 'INZ 226', '08:00')], logged: [byHand('M', 'INZ 122', '08:14')], detected: [seen('INZ 122', '08:14')], reporting: new Set(['INZ226', 'INZ122']) })
+  assert.deepEqual(d.checks.map((c) => [c.kind, c.status, c.allocation_id]), [['plan', 'confirmed', 'M']])
+})
+
+test('two real unplanned runs by one bus are both kept', () => {
+  const d = day([], [byJob('A', 'INZ 120', '06:30'), byJob('B', 'INZ 120', '08:20')], [seen('INZ 120', '06:30'), seen('INZ 120', '08:20')])
+  assert.deepEqual(d.superseded, []); assert.equal(d.checks.length, 2)
+})
+
+test('a trip logged before it is due waits for Geotab instead of "not seen"', () => {
+  const at2 = (hm: string) => reconcileDay({ date: '2026-12-21', nowIso: at(hm), plan: [trip('P', 'INZ 122', '12:30')], logged: [byHand('M', 'INZ 122', '12:30', 'Pineapple', 'P')], detected: [], reporting: new Set(['INZ122']) }).checks[0].status
+  assert.equal(at2('11:00'), 'pending'); assert.equal(at2('14:00'), 'logged_not_seen')
 })

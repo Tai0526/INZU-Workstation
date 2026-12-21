@@ -13,7 +13,8 @@ import SearchableSelect from '@/components/ui/SearchableSelect'
 import { useVehicles } from '@/lib/fleet/store'
 import { useDrivers } from '@/lib/drivers/store'
 import { useAllocations, allocationsStore, useDailyPlan, useAllocPlanLinks, allocPlanLinks } from '@/lib/operations/store'
-import { useTripChecks, dismissCheck, siteHM, type TripCheck } from '@/lib/geotab/store'
+import { duplicatesOf, planOf, runsByPlan, saveRuns, saveSummary } from '@/lib/operations/logRuns'
+import { useTripChecks, useGeoPlaces, dismissCheck, siteHM, type GeoPlace, type TripCheck } from '@/lib/geotab/store'
 import StatusPill from '@/components/geotab/StatusPill'
 import BusTripCounts from '@/components/ops/BusTripCounts'
 import { ExportMenu, PERIODS, localToday, periodOf, shiftDate, toMin } from '@/components/ops/kit'
@@ -138,16 +139,14 @@ export default function BusAllocation() {
   // Resolve which plan trip a logged run fulfils: the app_config link first,
   // falling back to a legacy plan_trip_id column if the DB happens to have one.
   const planIds = useMemo(() => new Set(dayPlan.map((t) => t.id)), [dayPlan])
-  const actualByPlan = useMemo(() => {
-    const m = new Map<string, Allocation>()
-    for (const a of dayRuns) { const pid = links[a.id] ?? a.plan_trip_id; if (pid) m.set(pid, a) }
-    return m
-  }, [dayRuns, links])
-  // A logged run is "planned" only if its linked plan trip still exists today.
-  const plannedIds = useMemo(
-    () => new Set(dayRuns.filter((a) => { const pid = links[a.id] ?? a.plan_trip_id; return !!pid && planIds.has(pid) }).map((a) => a.id)),
-    [dayRuns, links, planIds],
-  )
+  const actualByPlan = useMemo(() => runsByPlan(dayRuns, links, planIds), [dayRuns, links, planIds])
+  // The run standing for each planned trip; a second entry for the same trip shows
+  // with the unplanned runs, marked as a duplicate, instead of hiding.
+  const plannedIds = useMemo(() => new Set([...actualByPlan.values()].map((a) => a.id)), [actualByPlan])
+  const allPlaces = useGeoPlaces()
+  const places = useMemo(() => allPlaces.filter((p) => p.branch === branch), [allPlaces, branch])
+  const duplicates = useMemo(() => duplicatesOf(dayRuns, links, planIds, places), [dayRuns, links, planIds, places])
+  const [notice, setNotice] = useState('') // what happened to the runs just added in bulk
   const unplanned = dayRuns.filter((a) => !plannedIds.has(a.id))
   // Geotab's verdicts for the day (written by the trip-check job every 30 min).
   const dayChecks = useMemo(() => allChecks.filter((c) => c.branch === branch && c.date === date), [allChecks, branch, date])
@@ -209,7 +208,7 @@ export default function BusAllocation() {
     for (const a of unplanned) {
       const check = runCheck.get(a.id)
       out.push({ kind: 'run', key: a.id, run: a, check, time: a.departure_time, type: a.trip_type, late: false,
-        attention: a.source === 'auto' || check?.status === 'logged_not_seen', verified: check?.status === 'confirmed', group: 'unplanned',
+        attention: a.source === 'auto' || duplicates.has(a.id) || check?.status === 'logged_not_seen', verified: check?.status === 'confirmed', group: 'unplanned',
         text: txt(a.fleet_no, a.driver_name, a.location, a.notes) })
     }
     for (const c of geoRuns) {
@@ -217,7 +216,7 @@ export default function BusAllocation() {
         attention: true, verified: false, group: 'unplanned', text: txt(c.fleet_no, c.route) })
     }
     return out.sort((a, b) => (a.time || '99').localeCompare(b.time || '99'))
-  }, [dayPlan, actualByPlan, planCheck, unplanned, runCheck, geoRuns, nowMin])
+  }, [dayPlan, actualByPlan, planCheck, unplanned, duplicates, runCheck, geoRuns, nowMin])
 
   const SHOW: Record<Show, (i: Item) => boolean> = {
     all: () => true, attention: (i) => i.attention, tolog: (i) => i.group === 'tolog', logged: (i) => i.group === 'logged',
@@ -246,7 +245,7 @@ export default function BusAllocation() {
 
   const renderItem = (i: Item) =>
     i.kind === 'plan' ? <PlanCard key={i.key} trip={i.trip} actual={i.actual} check={i.check} late={i.late} next={i.key === nextKey} canPlan={canPlan} isAdmin={isAdmin} branch={branch} date={date} vehicles={vehicles} drivers={drivers} />
-      : i.kind === 'run' ? <ActualCard key={i.key} run={i.run} check={i.check} canPlan={canPlan} onEdit={() => setRunModal({ open: true, editing: i.run })} />
+      : i.kind === 'run' ? <ActualCard key={i.key} run={i.run} check={i.check} duplicateOf={duplicates.get(i.run.id)} canPlan={canPlan} onEdit={() => setRunModal({ open: true, editing: i.run })} />
         : <GeotabRunCard key={i.key} check={i.check} canPlan={canPlan} onLog={() => logGeotabRun(i.check)} />
   const grid = 'grid grid-cols-1 items-start gap-3 sm:grid-cols-2 lg:grid-cols-3'
 
@@ -329,6 +328,13 @@ export default function BusAllocation() {
         </div>
       </div>
 
+      {notice && (
+        <div className="flex items-start gap-2 rounded-lg border border-status-good/30 bg-status-good/5 px-3 py-2 text-sm text-navy">
+          <CheckCircle2 size={16} className="mt-0.5 shrink-0 text-status-good" /> <span className="flex-1">{notice}</span>
+          <button onClick={() => setNotice('')} title="Close" className="text-status-neutral hover:text-navy"><X size={15} /></button>
+        </div>
+      )}
+
       {view === 'board' && (dayPlan.length === 0 && dayRuns.length === 0 && geoRuns.length === 0 ? (
         <div className="card flex flex-col items-center gap-2 py-12 text-center text-sm text-status-neutral">
           <Bus size={26} className="text-status-neutral/60" />
@@ -397,9 +403,9 @@ export default function BusAllocation() {
         <BusTripCounts allocations={branchAllocs} vehicles={vehicles.filter((v) => v.status === 'active')} anchor={date} defaultScope="month" branchLabel={branchLabel} />
       )}
 
-      <MultiRunModal open={multiOpen} onClose={() => setMultiOpen(false)} branch={branch} date={date} vehicles={vehicles} drivers={drivers} locations={locations} />
-      <RunModal state={runModal} onClose={() => setRunModal({ open: false, editing: null })} branch={branch} date={date} vehicles={vehicles} drivers={drivers} locations={locations} />
-      <AllocImportModal open={importOpen} onClose={() => setImportOpen(false)} branch={branch} />
+      <MultiRunModal places={places} onSaved={setNotice} open={multiOpen} onClose={() => setMultiOpen(false)} branch={branch} date={date} vehicles={vehicles} drivers={drivers} locations={locations} />
+      <RunModal places={places} state={runModal} onClose={() => setRunModal({ open: false, editing: null })} branch={branch} date={date} vehicles={vehicles} drivers={drivers} locations={locations} />
+      <AllocImportModal places={places} open={importOpen} onClose={() => setImportOpen(false)} branch={branch} />
       <AllocEmailModal open={emailOpen} onClose={() => setEmailOpen(false)} date={date} branchLabel={branchLabel} runCount={dayRuns.length} makePdf={() => { const st = story(); return storyPdf(date, branchLabel, st.rows, st.summary) }} />
 
       {!ROLES[role].canToggleBranch && <p className="text-xs text-status-neutral">Showing {branchLabel} only.</p>}
@@ -440,7 +446,8 @@ function PlanCard({ trip, actual, check, late, next, canPlan, isAdmin, branch, d
   const [open, setOpen] = useState(false)
   const [detail, setDetail] = useState(false)
   // An auto-logged run carries the bus's capacity as passengers until someone enters the real count.
-  const needsCount = actual?.source === 'auto'
+  // So does a run logged with no passenger number (e.g. from a sheet).
+  const needsCount = !!actual && (actual.source === 'auto' || actual.passengers == null)
   const [pax, setPax] = useState('')
   const [time, setTime] = useState('')
   const [fleet, setFleet] = useState('')
@@ -467,10 +474,13 @@ function PlanCard({ trip, actual, check, late, next, canPlan, isAdmin, branch, d
       route_id: '', location: joinRoute(trip.from_location, trip.to_location), planned_km: 0,
       departure_time: time, passengers: pax === '' ? null : Number(pax), notes: reason.trim(),
     }
-    // Link the run to its plan via app_config (not a table column) so it persists
-    // even if the live DB lacks the optional plan_trip_id column.
-    if (actual) allocationsStore.update(actual.id, needsCount ? { ...payload, source: 'auto_corrected' as const } : payload)
-    else { const created = allocationsStore.add(payload); allocPlanLinks.set(created.id, trip.id) }
+    // The link is on the run itself. (It used to live only in one shared list, where two
+    // people saving at once could wipe each other's link.) Look at the latest runs, not
+    // this card's: a double tap or a second phone must not log the trip twice.
+    const already = actual ?? allocationsStore.list().find((a) => a.branch === branch && a.date === date && planOf(a, allocPlanLinks.get(), new Set([trip.id])) === trip.id)
+    if (already && !actual && already.source !== 'auto') alert(`${trip.fleet_no} ${trip.departure_time} is already logged by ${already.created_by} (${already.passengers ?? 'no'} passengers), so it was not logged again.`)
+    else if (already) allocationsStore.update(already.id, already.source === 'auto' ? { ...payload, source: 'auto_corrected' as const } : payload)
+    else allocationsStore.add({ ...payload, plan_trip_id: trip.id })
     setOpen(false)
   }
 
@@ -516,7 +526,7 @@ function PlanCard({ trip, actual, check, late, next, canPlan, isAdmin, branch, d
             <div className="flex items-center gap-2">
               <AutoNote run={actual} />
               {needsCount && canPlan
-                ? <button onClick={begin} className="ml-auto shrink-0 rounded-md bg-brand px-2 py-1 text-xs font-semibold text-white hover:bg-brand/90">Enter real count</button>
+                ? <button onClick={begin} className="ml-auto shrink-0 rounded-md bg-brand px-2 py-1 text-xs font-semibold text-white hover:bg-brand/90">{actual.source === 'auto' ? 'Enter real count' : 'Enter count'}</button>
                 : <button onClick={begin} className="ml-auto inline-flex shrink-0 items-center gap-1 text-xs font-medium text-brand hover:underline"><Lock size={11} /> Correct (admin)</button>}
             </div>
           ) : <AutoNote run={actual} />}
@@ -570,7 +580,7 @@ function PlanCard({ trip, actual, check, late, next, canPlan, isAdmin, branch, d
 }
 
 // An unplanned (ad-hoc) actual run.
-function ActualCard({ run, check, canPlan, onEdit }: { run: Allocation; check?: TripCheck; canPlan: boolean; onEdit: () => void }) {
+function ActualCard({ run, check, duplicateOf, canPlan, onEdit }: { run: Allocation; check?: TripCheck; duplicateOf?: Allocation; canPlan: boolean; onEdit: () => void }) {
   const [detail, setDetail] = useState(false)
   // (The section heading already says "Unplanned"; the card shows the verdict.)
   return (
@@ -578,9 +588,10 @@ function ActualCard({ run, check, canPlan, onEdit }: { run: Allocation; check?: 
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <TypePill type={run.trip_type} />
         <span className="inline-flex items-center gap-1 text-xs text-status-neutral"><Clock size={12} /> {isAuto(run) ? 'Moved ' : ''}{run.departure_time || '—'}</span>
-        <span className="text-[11px] font-semibold text-[#8a6d10]">Unplanned</span>
+        <span className="text-[11px] font-semibold text-[#8a6d10]">{duplicateOf ? '' : 'Unplanned'}</span>
         <span className="ml-auto shrink-0">
-          {isAuto(run) ? <StatusPill status="auto_logged" /> : check && check.status !== 'pending' ? <StatusPill status={check.status} /> : null}
+          {duplicateOf ? <span className="inline-flex items-center gap-1 rounded-full bg-status-warning/20 px-2 py-0.5 text-[11px] font-semibold text-[#8a6d10]"><AlertTriangle size={11} /> Possible duplicate</span>
+            : isAuto(run) ? <StatusPill status="auto_logged" /> : check && check.status !== 'pending' ? <StatusPill status={check.status} /> : null}
         </span>
       </div>
       <div className="mt-2 flex items-center gap-2">
@@ -590,6 +601,7 @@ function ActualCard({ run, check, canPlan, onEdit }: { run: Allocation; check?: 
       </div>
       <div className="mt-0.5 text-xs text-status-neutral">{run.location || '—'}</div>
       {detail && <GeotabDetail check={check} />}
+      {duplicateOf && <div className="mt-1.5 text-xs text-[#8a6d10]">Same run as the {duplicateOf.departure_time} entry with {duplicateOf.passengers ?? 'no'} passengers{isAuto(duplicateOf) ? ' (auto-logged)' : ''}. Remove the one that is wrong.</div>}
       <div className="mt-2 space-y-1.5 border-t border-black/5 pt-2">
         {run.notes && !isAuto(run) && <div className="text-xs text-status-neutral">Reason: <span className="font-medium text-navy">{run.notes}</span></div>}
         <div className="flex items-center gap-3 text-sm">
@@ -640,7 +652,7 @@ interface DraftRow { trip_type: TripType; fleet_no: string; reg_no: string; driv
 const emptyRow = (): DraftRow => ({ trip_type: 'pickup', fleet_no: '', reg_no: '', driver_name: '', gate: DEFAULT_TO_LOCATION, other: '', departure_time: '', passengers: '', notes: '' })
 const rowCls = 'w-full rounded-lg border border-black/15 bg-white px-2 py-1.5 text-sm text-navy outline-none focus:border-brand'
 
-function MultiRunModal({ open, onClose, branch, date, vehicles, drivers, locations }: { open: boolean; onClose: () => void; branch: BranchCode; date: string; vehicles: any[]; drivers: any[]; locations: string[] }) {
+function MultiRunModal({ places, onSaved, open, onClose, branch, date, vehicles, drivers, locations }: { places: GeoPlace[]; onSaved: (msg: string) => void; open: boolean; onClose: () => void; branch: BranchCode; date: string; vehicles: any[]; drivers: any[]; locations: string[] }) {
   const otherOptions = useMemo(() => locations.filter((l) => !GATES.includes(l)).map((l) => ({ value: l, label: l })), [locations])
   const [d, setD] = useState(date)
   const [rows, setRows] = useState<DraftRow[]>([emptyRow(), emptyRow(), emptyRow()])
@@ -662,7 +674,7 @@ function MultiRunModal({ open, onClose, branch, date, vehicles, drivers, locatio
         departure_time: r.departure_time, passengers: r.passengers ? Number(r.passengers) : null, notes: r.notes.trim(),
       }
     })
-    if (valid.length) allocationsStore.bulkAdd(valid)
+    if (valid.length) onSaved(saveSummary(saveRuns(valid, places)))
     onClose()
   }
 
@@ -707,7 +719,7 @@ function MultiRunModal({ open, onClose, branch, date, vehicles, drivers, locatio
   )
 }
 
-function RunModal({ state, onClose, branch, date, vehicles, drivers, locations }: { state: RunModalState; onClose: () => void; branch: BranchCode; date: string; vehicles: any[]; drivers: any[]; locations: string[] }) {
+function RunModal({ places, state, onClose, branch, date, vehicles, drivers, locations }: { places: GeoPlace[]; state: RunModalState; onClose: () => void; branch: BranchCode; date: string; vehicles: any[]; drivers: any[]; locations: string[] }) {
   const e = state.editing
   const otherOptions = useMemo(() => locations.filter((l) => !GATES.includes(l)).map((l) => ({ value: l, label: l })), [locations])
   const [f, setF] = useState<AllocationInput>(blank(branch, date))
@@ -738,7 +750,15 @@ function RunModal({ state, onClose, branch, date, vehicles, drivers, locations }
     const from = isPickup ? other : gate
     const to = isPickup ? gate : other
     const payload: AllocationInput = { ...f, location: joinRoute(from, to) }
-    if (e) allocationsStore.update(e.id, e.source === 'auto' ? { ...payload, source: 'auto_corrected' as const } : payload); else allocationsStore.add(payload)
+    if (e) allocationsStore.update(e.id, e.source === 'auto' ? { ...payload, source: 'auto_corrected' as const } : payload)
+    else {
+      const dup = saveRuns([payload], places).duplicates[0]
+      if (dup) {
+        const { run } = dup
+        if (!confirm(`${run.fleet_no} at ${run.departure_time} is already logged (${run.passengers ?? 'no'} passengers, by ${run.created_by}).\n\nSave this as a second, separate run?`)) return
+        saveRuns([payload], places, true)
+      }
+    }
     onClose()
   }
 
@@ -853,11 +873,11 @@ function AllocEmailModal({ open, onClose, date, branchLabel, runCount, makePdf }
   )
 }
 
-function AllocImportModal({ open, onClose, branch }: { open: boolean; onClose: () => void; branch: BranchCode }) {
+function AllocImportModal({ places, open, onClose, branch }: { places: GeoPlace[]; open: boolean; onClose: () => void; branch: BranchCode }) {
   const [fileName, setFileName] = useState('')
   const [parsed, setParsed] = useState<AllocImportResult | null>(null)
   const [busy, setBusy] = useState(false)
-  const [done, setDone] = useState<number | null>(null)
+  const [done, setDone] = useState<string | null>(null)
 
   function close() { setFileName(''); setParsed(null); setBusy(false); setDone(null); onClose() }
   async function onFile(e: React.ChangeEvent<HTMLInputElement>) {
@@ -866,7 +886,7 @@ function AllocImportModal({ open, onClose, branch }: { open: boolean; onClose: (
     try { setParsed(await parseAllocations(file, branch)) } catch { setParsed({ valid: [], errors: [{ row: 0, reason: 'Could not read file. Use the template.' }] }) } finally { setBusy(false) }
     e.target.value = ''
   }
-  function commit() { if (!parsed) return; allocationsStore.bulkAdd(parsed.valid); setDone(parsed.valid.length); setParsed(null) }
+  function commit() { if (!parsed) return; setDone(saveSummary(saveRuns(parsed.valid, places))); setParsed(null) }
 
   return (
     <Modal open={open} onClose={close} title="Bulk upload daily allocation" subtitle="Upload the day sheet — Date, Driver, Fleet No, Reg No, Location, Time, Passengers."
@@ -895,7 +915,7 @@ function AllocImportModal({ open, onClose, branch }: { open: boolean; onClose: (
           )}
         </div>
       )}
-      {done !== null && <div className="mt-4 flex flex-col items-center gap-2 rounded-xl bg-canvas px-6 py-8 text-center"><CheckCircle2 size={26} className="text-status-good" /><div className="font-display text-base font-semibold text-navy">Imported {done} run(s)</div></div>}
+      {done !== null && <div className="mt-4 flex flex-col items-center gap-2 rounded-xl bg-canvas px-6 py-8 text-center"><CheckCircle2 size={26} className="text-status-good" /><div className="font-display text-base font-semibold text-navy">{done}</div></div>}
     </Modal>
   )
 }
