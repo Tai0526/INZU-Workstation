@@ -1,6 +1,6 @@
 import {
   LayoutDashboard, Truck, Users, Gauge, Route as RouteIcon, Milestone, Fuel,
-  ShieldCheck, Wrench, Wallet, UserCog, ReceiptText, FolderOpen, Settings,
+  ShieldCheck, Wrench, Wallet, UserCog, ReceiptText, FolderOpen, Settings, MapPinned,
   type LucideIcon,
 } from 'lucide-react'
 import type { ModuleKey } from './permissions'
@@ -70,7 +70,6 @@ export const NAV: NavNode[] = [
       { label: 'Weekly Plan', path: '/operations/weekly-plan', blurb: 'Assign drivers to vehicles for the week. Drag (or tap) on-shift drivers onto a bus; pull in off-duty drivers to cover a shortage and it logs overtime automatically.' },
       { label: 'Bus Allocation', path: '/operations/allocation', blurb: 'The actuals report of how buses moved — driver, bus, route, time and passengers carried. Routes are pulled from the Mileage catalogue.' },
       { label: 'Trip Verification', path: '/operations/verification', blurb: 'Geotab checks every planned and logged trip against what the buses actually did — runs made but not logged, runs logged but never made — using business rules on geotab-lab zones.' },
-      { label: 'Tracking', path: '/operations/tracking', blurb: 'Where every bus is now, and any bus’s week: paid and unpaid trips, who drove, speeding and anything worth checking, from Geotab.' },
     ],
   },
   {
@@ -146,6 +145,10 @@ export const NAV: NavNode[] = [
   {
     module: 'petty_cash', label: 'Petty Cash Requisition', icon: ReceiptText, standalone: true,
     pages: [{ label: 'Petty Cash Requisition', path: '/petty-cash', blurb: 'Request-first model: amount, reason, branch, department, date needed. Safety Officer checks; Ops/Asst Ops gives final approval (first to act).' }],
+  },
+  {
+    module: 'tracking', label: 'Tracking', icon: MapPinned, standalone: true,
+    pages: [{ label: 'Tracking', path: '/tracking', blurb: 'Where every bus is now, and any bus’s week: paid and unpaid trips, who drove, speeding and anything worth checking, from Geotab.' }],
   },
   {
     module: 'documents', label: 'Documents', icon: FolderOpen, standalone: true,

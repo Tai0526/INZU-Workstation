@@ -7,7 +7,7 @@
 //                                                                same rules as trip-check
 //   { action: 'places', branch }                  → { places }    Geotab zones around the branch, by name
 //
-// The caller must be signed in, active, allowed to see Operations, and asking about a
+// The caller must be signed in, active, allowed to see Tracking, and asking about a
 // branch they belong to. Only vehicles in that branch's register are ever returned.
 //
 // Deploy:  supabase functions deploy vehicle-track   (verify_jwt off in config.toml;
@@ -24,10 +24,9 @@ const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { ...cors, 'Content-Type': 'application/json' } })
 
 // Same defaults as the app (lib/permissions.ts, lib/roles.ts), used when an admin has not changed them.
-const SEES_OPERATIONS = ['administrator', 'board_chairman', 'board_member', 'finance_director', 'managing_director', 'operations_manager',
-  'asst_operations_manager', 'route_supervisor', 'bus_controller', 'tracker', 'fuel_controller', 'fuel_supervisor', 'viewer']
+const SEES_TRACKING = ['administrator', 'operations_manager', 'tracker']
 const ALL_BRANCHES = ['administrator', 'board_chairman', 'board_member', 'managing_director', 'finance_director', 'hr_manager']
-const PAGE = '/operations/tracking'
+const PAGE = '/tracking'
 
 // deno-lint-ignore no-explicit-any
 type Row = Record<string, any>
@@ -48,9 +47,9 @@ Deno.serve(async (req: Request) => {
   const { data: prof } = await db.from('profiles').select('role, active, branch, extra_branches, perm_overrides, hidden_pages').eq('id', user.id).single()
   if (!prof?.active) return json({ error: 'Your account is not active' }, 403)
   const { data: cfg } = await db.from('app_config').select('value').eq('key', 'role_perms').maybeSingle()
-  const saved = (cfg?.value as Row | null)?.[prof.role]
-  const access = prof.perm_overrides?.operations ?? (saved ? saved.operations ?? 'none' : SEES_OPERATIONS.includes(prof.role) ? 'view' : 'none')
-  if (access === 'none' || (prof.hidden_pages ?? []).includes(PAGE)) return json({ error: 'You do not have access to vehicle tracking' }, 403)
+  // As in the app: the person's own setting, then the role's, then the default. Administrators always can.
+  const access = prof.perm_overrides?.tracking ?? (cfg?.value as Row | null)?.[prof.role]?.tracking ?? (SEES_TRACKING.includes(prof.role) ? 'view' : 'none')
+  if (prof.role !== 'administrator' && (!['view', 'edit'].includes(access) || (prof.hidden_pages ?? []).includes(PAGE))) return json({ error: 'You do not have access to vehicle tracking' }, 403)
 
   const body = await req.json().catch(() => ({})) as { action?: string; branch?: string; fleet_no?: string; dates?: string[] }
   const branch = String(body.branch ?? '')

@@ -107,7 +107,7 @@ const REAL_PAGES: Record<string, React.ComponentType> = {
   '/operations/weekly-plan': WeeklyPlan,
   '/operations/allocation': BusAllocation,
   '/operations/verification': TripVerification,
-  '/operations/tracking': Tracking,
+  '/tracking': Tracking,
   '/mileage': MileageOverview,
   '/mileage/log': MileageLog,
   '/mileage/vehicles': MileageVehicles,

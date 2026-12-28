@@ -16,6 +16,7 @@ export type ModuleKey =
   | 'payroll'
   | 'hr'
   | 'petty_cash'
+  | 'tracking'
   | 'documents'
   | 'admin'
 
@@ -25,7 +26,7 @@ export type PermMap = Partial<Record<ModuleKey, Permission>>
 export const MODULE_LABEL: Record<ModuleKey, string> = {
   dashboard: 'Dashboard', fleet: 'Fleet', drivers: 'Drivers', speed: 'Speed Management',
   operations: 'Operations', mileage: 'Mileage', fuel: 'Fuel', safety: 'Safety', workshop: 'Workshop', payroll: 'Payroll',
-  hr: 'HR', petty_cash: 'Petty Cash', documents: 'Documents', admin: 'Admin',
+  hr: 'HR', petty_cash: 'Petty Cash', tracking: 'Tracking', documents: 'Documents', admin: 'Admin',
 }
 /**
  * Retired modules — hidden from everyone (menu, pages, notifications, permission
@@ -51,8 +52,11 @@ const BASE: PermMap = {
 // Every sidebar section is its own module, so access is controlled per section:
 // `operations` = planning (Daily/Weekly Plan, Allocation); `mileage` = billing;
 // `fuel` = the fuel section.
+// `tracking` (live map, trips, drivers, speeding) is for administrators, operations
+// managers and trackers; Admin can open it to a role or a person. supabase/functions/vehicle-track
+// holds the same default, so keep the two in step.
 export const DEFAULT_OVERRIDES: Record<RoleKey, PermMap> = {
-  administrator: { fleet: 'edit', drivers: 'edit', speed: 'edit', operations: 'edit', mileage: 'edit', fuel: 'edit', safety: 'edit', workshop: 'edit', payroll: 'edit', hr: 'edit', documents: 'edit', admin: 'edit' },
+  administrator: { fleet: 'edit', drivers: 'edit', speed: 'edit', operations: 'edit', mileage: 'edit', fuel: 'edit', safety: 'edit', workshop: 'edit', payroll: 'edit', hr: 'edit', tracking: 'edit', documents: 'edit', admin: 'edit' },
   board_chairman: { fleet: 'view', drivers: 'view', speed: 'view', operations: 'view', mileage: 'view', fuel: 'view', safety: 'view', workshop: 'view', payroll: 'view', hr: 'view' },
   board_member: { fleet: 'view', drivers: 'view', speed: 'view', operations: 'view', mileage: 'view', fuel: 'view', safety: 'view', workshop: 'view', payroll: 'view', hr: 'view' },
   finance_director: { fleet: 'view', drivers: 'view', speed: 'view', operations: 'view', mileage: 'view', fuel: 'view', safety: 'view', workshop: 'view', payroll: 'view', hr: 'view' },
@@ -61,7 +65,7 @@ export const DEFAULT_OVERRIDES: Record<RoleKey, PermMap> = {
   // still grant it per-user via a permission override if they want a deputy.
   managing_director: { fleet: 'view', drivers: 'view', speed: 'view', operations: 'view', mileage: 'view', fuel: 'view', safety: 'view', workshop: 'view', payroll: 'edit', hr: 'view', documents: 'edit' },
 
-  operations_manager: { fleet: 'edit', drivers: 'edit', speed: 'edit', operations: 'edit', mileage: 'edit', fuel: 'edit', safety: 'edit', workshop: 'view', payroll: 'edit', hr: 'view', documents: 'edit' },
+  operations_manager: { fleet: 'edit', drivers: 'edit', speed: 'edit', operations: 'edit', mileage: 'edit', fuel: 'edit', safety: 'edit', workshop: 'view', payroll: 'edit', hr: 'view', tracking: 'edit', documents: 'edit' },
   asst_operations_manager: { fleet: 'edit', drivers: 'edit', speed: 'edit', operations: 'edit', mileage: 'edit', fuel: 'edit', safety: 'view', workshop: 'view', payroll: 'view', hr: 'view', documents: 'edit' },
 
   // HR Manager can view Safety to conclude disciplinary / speeding cases alongside Ops.
@@ -77,7 +81,7 @@ export const DEFAULT_OVERRIDES: Record<RoleKey, PermMap> = {
 
   bus_controller: { operations: 'edit', mileage: 'view', fuel: 'view' },
   // The Tracker enters the daily mileage — mileage:edit is their core job.
-  tracker: { speed: 'edit', operations: 'edit', mileage: 'edit', fuel: 'view' },
+  tracker: { speed: 'edit', operations: 'edit', mileage: 'edit', fuel: 'view', tracking: 'view' },
   // Fuel staff OWN the Fuel section; they see the day's plans but stay out of
   // billing (their old operations:edit only existed because Fuel lived there).
   fuel_controller: { fuel: 'edit', operations: 'view' },
