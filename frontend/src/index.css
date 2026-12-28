@@ -168,3 +168,8 @@
 .dark *::-webkit-scrollbar-thumb {
   background: rgba(255, 255, 255, 0.18);
 }
+
+/* Place names on the Tracking map: small and quiet, so the buses stand out.
+   The map tiles are always light, so these stay dark-on-light in dark mode too. */
+.leaflet-tooltip.track-place { padding: 1px 5px; border: 0; border-radius: 4px; box-shadow: none; background: rgb(255 255 255 / 0.8); color: #0f1b33; font: 600 11px/15px 'DM Sans', system-ui, sans-serif; }
+.leaflet-tooltip.track-place::before { display: none; }

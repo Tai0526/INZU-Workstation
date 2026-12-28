@@ -70,6 +70,7 @@ export const NAV: NavNode[] = [
       { label: 'Weekly Plan', path: '/operations/weekly-plan', blurb: 'Assign drivers to vehicles for the week. Drag (or tap) on-shift drivers onto a bus; pull in off-duty drivers to cover a shortage and it logs overtime automatically.' },
       { label: 'Bus Allocation', path: '/operations/allocation', blurb: 'The actuals report of how buses moved — driver, bus, route, time and passengers carried. Routes are pulled from the Mileage catalogue.' },
       { label: 'Trip Verification', path: '/operations/verification', blurb: 'Geotab checks every planned and logged trip against what the buses actually did — runs made but not logged, runs logged but never made — using business rules on geotab-lab zones.' },
+      { label: 'Tracking', path: '/operations/tracking', blurb: 'Where every bus is now, and a replay of any bus’s day — its route, speeds and stops, from Geotab.' },
     ],
   },
   {

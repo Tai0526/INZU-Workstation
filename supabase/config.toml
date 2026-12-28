@@ -16,3 +16,7 @@ verify_jwt = false
 # Called by pg_cron (x-cron-secret) and by operations users' "Check now"
 # (JWT checked inside the function), so the platform gate is off.
 verify_jwt = false
+
+[functions.vehicle-track]
+# Called by signed-in users; the function checks who they are itself.
+verify_jwt = false
