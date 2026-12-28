@@ -133,18 +133,8 @@ export default function BusHistory({ branch, fleets, zones, query, onChange }: {
             </div>
           </div>
 
-          <div className="card p-3">
-            <div className="mb-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-status-neutral">
-              <span className="text-sm font-semibold text-navy">Each day at a glance</span>
-              <Key color={PAID}>Paid</Key><Key color={UNPAID}>Unpaid</Key><Key color={SPEEDING}>Speeding</Key>
-              <span className="ml-auto">{dates.length > 1 ? 'Untick a day to leave it out. ' : ''}Tap a block to see the trip.</span>
-            </div>
-            <div className="overflow-x-auto"><div className="min-w-[560px]">
-              <div className="ml-28 mr-14 flex justify-between text-[10px] text-status-neutral" aria-hidden>{['03:00', '09:00', '15:00', '21:00', '03:00'].map((h, i) => <span key={i}>{h}</span>)}</div>
-              {days.map((d) => <DayRow key={d.day.date} day={d.day} trips={d.trips} info={d.info} tick={dates.length > 1} out={off.includes(d.day.date)} show={show} sel={sel} onPick={jumpTo}
-                onToggle={() => { const next = off.includes(d.day.date) ? off.filter((x) => x !== d.day.date) : [...off, d.day.date]; if (next.length < dates.length) onChange({ ...query, off: next }) }} />)}
-            </div></div>
-          </div>
+          <DaysPanel days={days} off={off} show={show} sel={sel} now={data?.now ?? 0} onPick={jumpTo}
+            onToggle={(d) => { const next = off.includes(d) ? off.filter((x) => x !== d) : [...off, d]; if (next.length < dates.length) onChange({ ...query, off: next }) }} />
 
           {issues.length > 0 && (
             <div className="card overflow-hidden">
@@ -197,34 +187,95 @@ function Tile({ color, label, value, sub, on, onClick }: { color: string; label:
     </button>
   )
 }
-const Key = ({ color, children }: { color: string; children: React.ReactNode }) => <span className="inline-flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-sm" style={{ background: color }} />{children}</span>
 const matches = (t: Trip, s: Show) => s === 'all' || (s === 'paid' ? t.paid : s === 'unpaid' ? !t.paid : t.speeding.length > 0)
+const HOUR = 3600_000
+interface DayView { day: TrackDay; trips: Trip[]; info: Map<string, TripInfo> }
 
-function DayRow({ day, trips, info, tick, out, show, sel, onPick, onToggle }: { day: TrackDay; trips: Trip[]; info: Map<string, TripInfo>; tick: boolean; out: boolean; show: Show; sel: string; onPick: (id: string) => void; onToggle: () => void }) {
-  const start = dayStart(day.date), x = (t: number) => `${((t - start) / DAY_MS) * 100}%`
-  const km = trips.reduce((s, t) => s + t.km, 0)
+/**
+ * A line per day. Paid trips are tall green blocks, unpaid ones low amber blocks on the
+ * same line, and speeding is a red flag with the top speed, so none of it rests on colour alone.
+ */
+function DaysPanel({ days, off, show, sel, now, onPick, onToggle }: { days: DayView[]; off: string[]; show: Show; sel: string; now: number; onPick: (id: string) => void; onToggle: (date: string) => void }) {
+  const [hover, setHover] = useState('')
+  // Only the hours the bus was active on any of the days, so the trips get the room.
+  const [h0, h1] = useMemo(() => {
+    const at = days.flatMap((d) => d.trips.flatMap((t) => [t.from - dayStart(d.day.date), t.to - dayStart(d.day.date)])).map((x) => x / HOUR)
+    if (!at.length) return [0, 24]
+    let a = Math.max(0, Math.floor(Math.min(...at) - 0.25)), b = Math.min(24, Math.ceil(Math.max(...at) + 0.25))
+    while (b - a < 8) { if (b < 24) b++; if (a > 0 && b - a < 8) a-- }
+    return [a, b]
+  }, [days])
+  const pct = (h: number) => `${((h - h0) / (h1 - h0)) * 100}%`
+  const step = h1 - h0 > 14 ? 3 : 2
+  const marks = Array.from({ length: 25 }, (_, h) => h).filter((h) => h >= h0 && h <= h1 && (h + 3) % step === 0)
+  const most = Math.max(1, ...days.map((d) => d.trips.reduce((s, t) => s + t.km, 0)))
+  const id = hover || sel
+  const lit = days.find((d) => d.trips.some((t) => t.id === id)), t = lit?.trips.find((x) => x.id === id), who = t && lit?.info.get(t.id)?.driver
+  // Night on site: before 06:00 and after 18:00, in hours since 03:00.
+  const nights = [[0, 3], [15, 24]].map(([a, b]) => [Math.max(a, h0), Math.min(b, h1)]).filter(([a, b]) => b > a)
+
   return (
-    <div className="flex items-center gap-2 py-1">
-      <label className={clsx('flex w-[6.5rem] shrink-0 items-center gap-1.5 text-xs font-medium', out ? 'text-status-neutral' : 'text-navy')}>{tick && <input type="checkbox" checked={!out} onChange={onToggle} />}{dayLabel(day.date)}</label>
-      <div className={clsx('relative h-7 flex-1 rounded bg-black/5', out && 'opacity-30')}>
-        {[6, 12, 18].map((h) => <span key={h} className="absolute inset-y-0 w-px bg-black/10" style={{ left: `${(h / 24) * 100}%` }} aria-hidden />)}
-        {!day.points.length && <span className="absolute inset-0 flex items-center px-2 text-xs text-status-neutral">No GPS</span>}
-        {trips.map((t) => {
-          const who = info.get(t.id)?.driver
-          const label = `${clock(t.from)} to ${clock(t.to)}, ${t.paid ? 'paid' : 'unpaid'}, ${t.fromName} to ${t.toName}${who ? `, ${who.name}` : ''}${t.speeding.length ? ', speeding' : ''}`
+    <div className="card overflow-hidden">
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-1 px-4 pb-1 pt-3">
+        <h2 className="font-display text-base font-bold text-navy">Each day at a glance</h2>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-status-neutral">
+          <span className="inline-flex items-center gap-1.5"><span className="h-3.5 w-3 rounded-[3px]" style={{ background: PAID }} />Paid</span>
+          <span className="inline-flex items-center gap-1.5"><span className="h-2 w-3 rounded-[2px]" style={{ background: UNPAID }} />Unpaid</span>
+          <span className="inline-flex items-center gap-1.5"><span className="rounded-full px-1.5 text-[10px] font-bold leading-4 text-white" style={{ background: SPEEDING }}>90</span>Speeding, top km/h</span>
+          <span className="inline-flex items-center gap-1.5"><span className="h-3.5 w-3 rounded-[3px] bg-navy/10" />Night</span>
+        </div>
+      </div>
+      {/* One fixed line that describes the trip under the pointer, instead of a pop-up covering its neighbours. */}
+      <div className="flex min-h-[1.75rem] items-center px-4 text-xs text-status-neutral" aria-hidden>
+        {t ? <span className="truncate"><b className="text-navy">{dayLabel(t.date)}, {clock(t.from)}–{clock(t.to)}</b> · <b style={{ color: t.paid ? PAID : UNPAID }}>{t.paid ? 'Paid' : 'Unpaid'}</b> · {t.fromName} → {t.toName} · {t.km.toFixed(0)} km{who ? ` · ${who.name}` : ''}{t.speeding.length ? <b style={{ color: SPEEDING }}> · {Math.round(topOf(t))} km/h</b> : ''}</span>
+          : `Choose a trip to see it on the map.${days.length > 1 ? ' Untick a day to leave it out.' : ''}`}
+      </div>
+      <div className="overflow-x-auto px-4 pb-3"><div className="min-w-[640px]" onMouseLeave={() => setHover('')}>
+        {days.map(({ day, trips, info }) => {
+          const out = off.includes(day.date), start = dayStart(day.date), at = (x: number) => (x - start) / HOUR
+          const paidKm = trips.filter((x) => x.paid).reduce((s, x) => s + x.km, 0), km = trips.reduce((s, x) => s + x.km, 0)
+          const [wd, ...rest] = dayLabel(day.date).replace(',', '').split(' ')
+          const nowAt = at(now)
           return (
-            <button key={t.id} disabled={out} onClick={() => onPick(t.id)} title={label} aria-label={label} aria-pressed={sel === t.id}
-              className={clsx('absolute inset-y-1 min-w-[5px] rounded-sm', sel === t.id && 'z-[1] ring-2 ring-navy ring-offset-1', !matches(t, show) && 'opacity-25')}
-              style={{ left: x(t.from), width: `${((t.to - t.from) / DAY_MS) * 100}%`, background: t.paid ? PAID : UNPAID }}>
-              {t.speeding.length > 0 && <span className="absolute -top-1 left-1/2 h-3 w-3 -translate-x-1/2 rounded-full border-2 border-white" style={{ background: SPEEDING }} />}
-            </button>
+            <div key={day.date} className={clsx('flex items-stretch border-t border-black/5', out && 'opacity-40')}>
+              <label className={clsx('sticky left-0 z-[2] -ml-4 flex w-28 shrink-0 items-center gap-2.5 bg-surface pl-4', days.length > 1 && 'cursor-pointer')}>
+                {days.length > 1 && <input type="checkbox" checked={!out} onChange={() => onToggle(day.date)} aria-label={`Include ${dayLabel(day.date)}`} className="h-4 w-4 accent-[#0F1B33]" />}
+                <span className="leading-tight"><span className="block text-sm font-bold text-navy">{wd}</span><span className="block text-[11px] text-status-neutral">{rest.join(' ')}</span></span>
+              </label>
+              <div className="relative h-14 flex-1">
+                {nights.map(([a, b]) => <span key={a} className="absolute inset-y-0 bg-navy/[0.05]" style={{ left: pct(a), width: `${((b - a) / (h1 - h0)) * 100}%` }} aria-hidden />)}
+                {marks.map((h) => <span key={h} className="absolute inset-y-0 w-px bg-black/[0.06]" style={{ left: pct(h) }} aria-hidden />)}
+                <span className="absolute inset-x-0 bottom-[11px] h-0.5 rounded bg-black/10" aria-hidden />
+                {nowAt > h0 && nowAt < h1 && <span className="absolute inset-y-0 w-0.5 bg-brand" style={{ left: pct(nowAt) }} title={`Now, ${clock(now)}`} aria-hidden />}
+                {!trips.length && <span className="absolute inset-0 flex items-center justify-center text-xs text-status-neutral"><span className="rounded bg-surface px-2 py-0.5">{day.points.length ? 'Did not go anywhere' : 'No GPS'}</span></span>}
+                {trips.map((x) => {
+                  const d = info.get(x.id)?.driver, chosen = sel === x.id
+                  const label = `${clock(x.from)} to ${clock(x.to)}, ${x.paid ? 'paid' : 'unpaid'}, ${x.fromName} to ${x.toName}${d ? `, ${d.name}` : ''}${x.speeding.length ? `, speeding at ${Math.round(topOf(x))} km/h` : ''}`
+                  return (
+                    // The button fills the row's height, so a short trip is still easy to hit.
+                    <button key={x.id} disabled={out} onClick={() => onPick(x.id)} onMouseEnter={() => setHover(x.id)} onFocus={() => setHover(x.id)} onBlur={() => setHover('')} aria-label={label} aria-pressed={chosen}
+                      className={clsx('group absolute inset-y-0 min-w-[8px] outline-none transition-opacity', !matches(x, show) && 'opacity-20')} style={{ left: pct(at(x.from)), width: `${((x.to - x.from) / HOUR / (h1 - h0)) * 100}%` }}>
+                      <span className={clsx('absolute inset-x-px bottom-3 rounded-[4px] transition-all group-hover:brightness-110 group-focus-visible:ring-2 group-focus-visible:ring-brand', x.paid ? 'h-6 group-hover:h-7' : 'h-3 group-hover:h-4', chosen && 'ring-2 ring-navy ring-offset-2 ring-offset-surface')} style={{ background: x.paid ? PAID : UNPAID }} />
+                      {x.speeding.length > 0 && <span className="absolute left-1/2 top-0.5 z-[1] -translate-x-1/2 rounded-full px-1.5 text-[10px] font-bold leading-4 text-white" style={{ background: SPEEDING }}>{Math.round(topOf(x))}</span>}
+                    </button>
+                  )
+                })}
+              </div>
+              <div className="flex w-28 shrink-0 flex-col justify-center pl-4" title={`${Math.round(paidKm)} km paid, ${Math.round(km - paidKm)} km unpaid`}>
+                <span className="text-sm font-bold tabular-nums text-navy">{Math.round(km)} <span className="text-[11px] font-normal text-status-neutral">km</span></span>
+                <span className="mt-1 flex h-1.5 overflow-hidden rounded-full bg-black/[0.06]" aria-hidden><span style={{ width: `${(paidKm / most) * 100}%`, background: PAID }} /><span style={{ width: `${((km - paidKm) / most) * 100}%`, background: UNPAID }} /></span>
+              </div>
+            </div>
           )
         })}
-      </div>
-      <span className="w-12 shrink-0 text-right text-xs tabular-nums text-status-neutral">{Math.round(km)} km</span>
+        <div className="relative ml-24 mr-28 h-4 border-t border-black/10 text-[11px] tabular-nums text-status-neutral" aria-hidden>
+          {marks.map((h) => <span key={h} className={clsx('absolute top-1', h === h0 ? '' : h === h1 ? '-translate-x-full' : '-translate-x-1/2')} style={{ left: pct(h) }}>{String((h + 3) % 24).padStart(2, '0')}:00</span>)}
+        </div>
+      </div></div>
     </div>
   )
 }
+const topOf = (t: Trip) => t.speeding.reduce((m, s) => Math.max(m, s.peak), 0)
 
 const DriverLine = ({ info }: { info?: TripInfo }) => (
   <span className="flex items-center gap-1 text-xs text-status-neutral"><User size={11} aria-hidden />{info?.driver ? <span><span className="font-medium text-navy">{info.driver.name}</span> · {info.driver.sure ? 'from ' : 'probably, from '}{info.driver.source}</span> : 'Driver not recorded'}</span>
