@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { Info, Pause, Play, Search, X, SkipBack, Crosshair } from 'lucide-react'
 import clsx from 'clsx'
@@ -6,9 +6,11 @@ import { useAuth } from '@/auth/AuthContext'
 import Button from '@/components/ui/Button'
 import SearchableSelect from '@/components/ui/SearchableSelect'
 import TrackingMap, { type MapDot, type MapLine } from '@/components/tracking/TrackingMap'
+import BusHistory from '@/components/tracking/BusHistory'
 import { useAllVehicles } from '@/lib/fleet/store'
-import { LIVE_EVERY_MS, fetchLive, fetchPlaces, fetchTrack, isSimulated, type LiveVehicle } from '@/lib/tracking/source'
-import { clock, indexAt, legsOf, opDate, placeAt, positionAt, skipStandstill, type Leg, type TrackPlace, type TrackPoint, type VehicleState } from '@/lib/tracking/replay'
+import { LIVE_EVERY_MS, fetchLive, fetchPlaces, fetchDays, isSimulated, type LiveVehicle } from '@/lib/tracking/source'
+import { clock, indexAt, legsOf, opDate, placeAt, positionAt, type Leg, type TrackPlace, type TrackPoint, type VehicleState } from '@/lib/tracking/replay'
+import { usePlayback } from '@/lib/tracking/usePlayback'
 
 const STATE: Record<VehicleState, { label: string; color: string }> = {
   moving: { label: 'Moving', color: '#2E7D4F' }, stopped: { label: 'Stopped', color: '#3F5F8F' }, lost: { label: 'No signal', color: '#B3261E' }, none: { label: 'No newer data', color: '#6B7280' },
@@ -25,7 +27,9 @@ const mins = (ms: number) => { const m = Math.round(ms / 60_000); return m < 60 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : 'Could not load positions')
 const inputCls = 'rounded-lg border border-black/15 bg-white px-3 py-2 text-sm text-navy outline-none focus:border-brand'
 
-/** Where the buses are now, and a replay of any bus's day. */
+type View = 'live' | 'history' | 'compare'
+
+/** Where the buses are now, one bus over a period, and several buses side by side. */
 export default function Tracking() {
   const { user } = useAuth()
   const branch = user!.branch
@@ -35,33 +39,41 @@ export default function Tracking() {
   const [places, setPlaces] = useState<TrackPlace[]>([])
   useEffect(() => { let on = true; fetchPlaces(branch).then((p) => on && setPlaces(p)).catch(() => { /* the map still works without names */ }); return () => { on = false } }, [branch])
 
-  const buses = (params.get('bus') ?? '').split(',').filter((f) => fleets.includes(f)).slice(0, MAX_BUSES)
-  const asked = params.get('date') ?? ''
-  const date = /^\d{4}-\d{2}-\d{2}$/.test(asked) && !isNaN(Date.parse(asked)) ? asked : opDate(Date.now())
-  const replaying = params.get('view') === 'replay'
-  const go = (view: 'live' | 'replay', b = buses, d = date) => setParams(view === 'live' ? {} : { view, bus: b.join(','), date: d }, { replace: true })
+  const known = useMemo(() => places.filter((p) => p.kind), [places]) // only INZU's own places are named on the open map
+  const today = opDate(Date.now())
+  const day = (k: string, or: string) => { const v = params.get(k) ?? ''; return /^\d{4}-\d{2}-\d{2}$/.test(v) && !isNaN(Date.parse(v)) && v <= today ? v : or }
+  const picked = (params.get('bus') ?? '').split(',').filter((f) => fleets.includes(f))
+  const buses = picked.slice(0, MAX_BUSES)
+  const asked = params.get('view')
+  const view: View = asked === 'history' || asked === 'compare' ? asked : 'live'
+  const to = day('to', today), week = opDate(Date.parse(`${to}T12:00:00Z`) - 6 * 86_400_000)
+  const earliest = opDate(Date.parse(`${to}T12:00:00Z`) - 13 * 86_400_000), asFrom = day('from', week)
+  const query = { bus: picked[0] ?? '', from: asFrom > to ? to : asFrom < earliest ? earliest : asFrom, to, off: (params.get('off') ?? '').split(',').filter(Boolean) }
+  const history = (q: typeof query) => setParams({ view: 'history', ...(q.bus && { bus: q.bus }), from: q.from, to: q.to, ...(q.off.length && { off: q.off.join(',') }) }, { replace: true })
+  const compare = (b: string[], d: string) => setParams({ view: 'compare', bus: b.join(','), date: d }, { replace: true })
+  const open = (v: View) => (v === 'live' ? setParams(picked.length ? { bus: picked.join(',') } : {}, { replace: true }) : v === 'history' ? history({ ...query, bus: picked[0] ?? '' }) : compare(buses, day('date', today)))
 
   return (
     <div className="page space-y-3">
       {isSimulated && (
         <div className="flex items-start gap-2 rounded-lg border border-status-warning/40 bg-status-warning/10 px-3 py-2 text-sm text-navy">
-          <Info size={16} className="mt-0.5 shrink-0" /><span><b>Sample movements, not real buses.</b> This copy isn't connected to Geotab. The roads are real; the times, speeds and stops are made up.</span>
+          <Info size={16} className="mt-0.5 shrink-0" /><span><b>Sample movements, not real buses.</b> This copy isn't connected to Geotab. The roads are real; the times, speeds and stops are made up{view === 'history' ? ', and so are the driver names and what was logged' : ''}.</span>
         </div>
       )}
       <div className="inline-flex overflow-hidden rounded-lg border border-black/15">
-        {([['live', 'Live'], ['replay', 'Replay']] as const).map(([k, label]) => (
-          <button key={k} onClick={() => go(k)} aria-pressed={replaying === (k === 'replay')} className={clsx('px-4 py-2 text-sm font-semibold', replaying === (k === 'replay') ? 'bg-navy text-white' : 'bg-white text-navy hover:bg-canvas')}>{label}</button>
+        {([['live', 'Live'], ['history', 'Bus history'], ['compare', 'Compare buses']] as [View, string][]).map(([k, label]) => (
+          <button key={k} onClick={() => open(k)} aria-pressed={view === k} className={clsx('px-4 py-2 text-sm font-semibold', view === k ? 'bg-navy text-white' : 'bg-white text-navy hover:bg-canvas')}>{label}</button>
         ))}
       </div>
-      {replaying
-        ? <Replay key={branch} fleets={fleets} buses={buses} date={date} places={places} onChange={(b, d) => go('replay', b, d)} />
-        : <Live key={branch} fleets={fleets} places={places} onReplay={(f) => go('replay', [f], opDate(Date.now()))} />}
+      {view === 'live' && <Live key={branch} fleets={fleets} zones={places} places={known} onHistory={(f) => history({ bus: f, from: today, to: today, off: [] })} />}
+      {view === 'history' && <BusHistory key={branch} branch={branch} fleets={fleets} zones={places} query={query} onChange={history} />}
+      {view === 'compare' && <Replay key={branch} fleets={fleets} buses={buses} date={day('date', today)} zones={places} places={known} onChange={compare} />}
     </div>
   )
 }
 
 // ── Live ───────────────────────────────────────────────────────────────────
-function Live({ fleets, places, onReplay }: { fleets: string[]; places: TrackPlace[]; onReplay: (f: string) => void }) {
+function Live({ fleets, zones, places, onHistory }: { fleets: string[]; zones: TrackPlace[]; places: TrackPlace[]; onHistory: (f: string) => void }) {
   const { user } = useAuth()
   const branch = user!.branch
   const [rows, setRows] = useState<LiveVehicle[] | null>(null)
@@ -113,7 +125,7 @@ function Live({ fleets, places, onReplay }: { fleets: string[]; places: TrackPla
             {!rows && !error && <li className="px-3 py-6 text-center text-sm text-status-neutral">Loading positions…</li>}
             {rows && !shown.length && <li className="px-3 py-6 text-center text-sm text-status-neutral">No buses match.</li>}
             {shown.map((v) => {
-              const place = placeAt(places, v)
+              const place = placeAt(zones, v)
               return (
                 <li key={v.fleet_no} className={clsx(picked === v.fleet_no && 'bg-brand-tint')}>
                   <button onClick={() => setPicked(picked === v.fleet_no ? '' : v.fleet_no)} className="flex w-full items-center gap-2 px-3 py-2 text-left">
@@ -122,7 +134,7 @@ function Live({ fleets, places, onReplay }: { fleets: string[]; places: TrackPla
                       <span className="block truncate text-xs text-status-neutral">{place ? `At ${place}` : 'On the road'}{Date.now() - v.t > 10 * 60_000 ? ` · last heard ${clock(v.t)}` : ''}</span></span>
                     <span className="text-xs font-medium text-navy">{v.state === 'moving' ? `${Math.round(v.kmh)} km/h` : STATE[v.state].label}</span>
                   </button>
-                  {picked === v.fleet_no && <div className="px-3 pb-2"><Button variant="secondary" onClick={() => onReplay(v.fleet_no)}><Play size={13} /> Replay today</Button></div>}
+                  {picked === v.fleet_no && <div className="px-3 pb-2"><Button variant="secondary" onClick={() => onHistory(v.fleet_no)}>See today’s trips</Button></div>}
                 </li>
               )
             })}
@@ -135,19 +147,24 @@ function Live({ fleets, places, onReplay }: { fleets: string[]; places: TrackPla
 }
 
 // ── Replay ─────────────────────────────────────────────────────────────────
-function Replay({ fleets, buses, date, places, onChange }: { fleets: string[]; buses: string[]; date: string; places: TrackPlace[]; onChange: (buses: string[], date: string) => void }) {
+function Replay({ fleets, buses, date, zones, places, onChange }: { fleets: string[]; buses: string[]; date: string; zones: TrackPlace[]; places: TrackPlace[]; onChange: (buses: string[], date: string) => void }) {
   const { user } = useAuth()
   const branch = user!.branch
   const [tracks, setTracks] = useState<Record<string, TrackPoint[]>>({})
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
-  const [t, setT] = useState(0)
-  const [playing, setPlaying] = useState(false)
   const [speed, setSpeed] = useState(60)
   const [skip, setSkip] = useState(true)
   const [follow, setFollow] = useState(false)
   const [focus, setFocus] = useState('')
   const busKey = buses.join(',')
+  const legs = useMemo(() => Object.fromEntries(Object.entries(tracks).map(([f, p]) => [f, legsOf(p)])) as Record<string, Leg[]>, [tracks])
+  const [start, end] = useMemo(() => {
+    const p = Object.values(tracks).filter((x) => x.length)
+    return p.length ? [Math.min(...p.map((x) => x[0].t)), Math.max(...p.map((x) => x[x.length - 1].t))] : [0, 0]
+  }, [tracks])
+  const allLegs = useMemo(() => Object.values(legs), [legs])
+  const { t, seek, playing, setPlaying } = usePlayback({ legs: allLegs, end, speed, skip })
 
   useEffect(() => {
     let on = true
@@ -155,44 +172,18 @@ function Replay({ fleets, buses, date, places, onChange }: { fleets: string[]; b
     if (!busKey) { setTracks({}); return }
     setLoading(true)
     const list = busKey.split(',')
-    Promise.all(list.map((f) => fetchTrack(branch, f, date))).then((got) => {
+    Promise.all(list.map((f) => fetchDays(branch, f, [date]).then((d) => d[0].points))).then((got) => {
       if (!on) return
       setTracks(Object.fromEntries(list.map((f, i) => [f, got[i]])))
       const starts = got.filter((p) => p.length).map((p) => (legsOf(p).find((l) => l.kind === 'drive')?.from ?? p[0].t))
-      setT(starts.length ? Math.min(...starts) : 0)
+      seek(starts.length ? Math.min(...starts) : 0)
     }).catch((e) => { if (on) { setTracks({}); setError(errorText(e)) } }).finally(() => { if (on) setLoading(false) })
     return () => { on = false }
-  }, [branch, busKey, date])
+  }, [branch, busKey, date, seek, setPlaying])
 
   const ready = buses.filter((f) => tracks[f]?.length)
   const readyKey = ready.join(',')
   const main = ready.includes(focus) ? focus : ready[0] ?? ''
-  const legs = useMemo(() => Object.fromEntries(Object.entries(tracks).map(([f, p]) => [f, legsOf(p)])) as Record<string, Leg[]>, [tracks])
-  const [start, end] = useMemo(() => {
-    const p = Object.values(tracks).filter((x) => x.length)
-    return p.length ? [Math.min(...p.map((x) => x[0].t)), Math.max(...p.map((x) => x[x.length - 1].t))] : [0, 0]
-  }, [tracks])
-
-  // The clock. Jumping to another moment restarts it from there.
-  const [jump, setJump] = useState(0)
-  const now = useRef(t)
-  now.current = t
-  useEffect(() => {
-    if (!playing) return
-    let raf = 0, last = performance.now(), shownAt = last, at = now.current
-    const all = Object.values(legs)
-    const tick = (n: number) => {
-      at += Math.min(250, n - last) * speed
-      last = n
-      if (skip) at = skipStandstill(all, at)
-      if (at >= end) { setT(end); setPlaying(false); return }
-      if (n - shownAt >= 33) { shownAt = n; setT(at) }
-      raf = requestAnimationFrame(tick)
-    }
-    raf = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(raf)
-  }, [playing, speed, skip, legs, end, jump])
-  const seek = useCallback((to: number) => { setT(to); setJump((n) => n + 1) }, [])
 
   // One bus: its path coloured by speed. Several: one colour each.
   const lines = useMemo<MapLine[]>(() => {
@@ -249,7 +240,7 @@ function Replay({ fleets, buses, date, places, onChange }: { fleets: string[]; b
           </div>
           <div className="space-y-2 border-t border-black/10 p-3">
             <div className="flex flex-wrap items-center gap-2">
-              <Button onClick={() => { if (!playing && t >= end) setT(start); setPlaying(!playing) }} disabled={!ready.length} className="w-24">{playing ? <><Pause size={14} /> Pause</> : <><Play size={14} /> Play</>}</Button>
+              <Button onClick={() => { if (!playing && t >= end) seek(start); setPlaying(!playing) }} disabled={!ready.length} className="w-24">{playing ? <><Pause size={14} /> Pause</> : <><Play size={14} /> Play</>}</Button>
               <Button variant="secondary" onClick={() => seek(start)} disabled={!ready.length} aria-label="Back to the start"><SkipBack size={14} /></Button>
               <span className="w-24 text-center font-display text-lg font-bold tabular-nums text-navy">{ready.length ? clock(t, true) : '--:--:--'}</span>
               <div className="inline-flex overflow-hidden rounded-lg border border-black/15" role="group" aria-label="Playback speed">
@@ -272,7 +263,7 @@ function Replay({ fleets, buses, date, places, onChange }: { fleets: string[]; b
           {pos.map(({ f, p }) => (
             <button key={f} onClick={() => setFocus(f)} className={clsx('flex w-full items-center gap-2 border-b border-black/10 px-3 py-2 text-left', f === main && ready.length > 1 && 'bg-brand-tint')}>
               <span className="h-2.5 w-2.5 rounded-full" style={{ background: BUS_COLORS[buses.indexOf(f)] }} />
-              <span className="min-w-0 flex-1"><span className="block text-sm font-semibold text-navy">{f}</span><span className="block truncate text-xs text-status-neutral">{p ? (placeAt(places, p) || 'On the road') : 'Not started yet'}</span></span>
+              <span className="min-w-0 flex-1"><span className="block text-sm font-semibold text-navy">{f}</span><span className="block truncate text-xs text-status-neutral">{p ? (placeAt(zones, p) || 'On the road') : 'Not started yet'}</span></span>
               <span className="text-sm font-semibold tabular-nums text-navy">{!p ? '' : p.state === 'moving' ? `${Math.round(p.kmh)} km/h` : STATE[p.state].label}</span>
             </button>
           ))}
@@ -282,7 +273,7 @@ function Replay({ fleets, buses, date, places, onChange }: { fleets: string[]; b
                 {[['Distance', `${Math.round(totals.km)} km`], ['Driving', mins(totals.drive)], ['Top speed', `${Math.round(totals.max)} km/h`]].map(([a, b]) => <div key={a} className="px-1 py-2"><div className="text-[11px] text-status-neutral">{a}</div><div className="text-sm font-bold text-navy">{b}</div></div>)}
               </div>
               {totals.lost && <div className="border-b border-black/10 px-3 py-1.5 text-xs text-status-critical">Signal was lost for part of the day, so the distance is a little low.</div>}
-              <LegList legs={legs[main]} track={tracks[main]} places={places} active={legs[main].findIndex((l) => l.from <= t && t < l.to)} onSeek={seek} />
+              <LegList legs={legs[main]} track={tracks[main]} places={zones} active={legs[main].findIndex((l) => l.from <= t && t < l.to)} onSeek={seek} />
             </>
           )}
         </div>

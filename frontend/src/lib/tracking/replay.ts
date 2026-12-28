@@ -3,8 +3,8 @@
  * so they can be tested on their own (tests/replay.test.ts).
  */
 export interface TrackPoint { t: number; lat: number; lng: number; kmh: number }
-/** A named place on the map: its outline. */
-export interface TrackPlace { name: string; points: { lat: number; lng: number }[] }
+/** A zone, by its name in the GPS system. kind is set for the places INZU works with (gate, townships, workshop). */
+export interface TrackPlace { name: string; points: { lat: number; lng: number }[]; kind?: string }
 export type VehicleState = 'moving' | 'stopped' | 'lost' | 'none'
 export interface Position { lat: number; lng: number; kmh: number; heading: number; state: VehicleState }
 

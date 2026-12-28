@@ -2,8 +2,10 @@
 // saves nothing. (The Geotab client itself refuses any call that could change Geotab.)
 //
 //   { action: 'live',   branch }                  → { vehicles }  latest position of each vehicle
-//   { action: 'track',  branch, fleet_no, date }  → { points }    one vehicle's operating day
-//   { action: 'places', branch }                  → { places }    outlines of the named places
+//   { action: 'track',  branch, fleet_no, dates } → { days }      one vehicle's operating days (up to 7):
+//                                                                its points, and the paid runs in them by the
+//                                                                same rules as trip-check
+//   { action: 'places', branch }                  → { places }    Geotab zones around the branch, by name
 //
 // The caller must be signed in, active, allowed to see Operations, and asking about a
 // branch they belong to. Only vehicles in that branch's register are ever returned.
@@ -12,7 +14,7 @@
 //          this function does its own check). Uses the same GEOTAB_* secrets as trip-check.
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { GeotabClient, allDevicesByFleet, gpsOf, opDayWindow, zonesOf } from '../_shared/geotab.ts'
-import { canonFleet } from '../_shared/tripCheck.ts'
+import { buildScope, canonFleet, detectRuns, extendThroughGate, joinStopOvers, movementsOf, strictRules, visitsOf, type PlaceDef, type Rule } from '../_shared/tripCheck.ts'
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -50,7 +52,7 @@ Deno.serve(async (req: Request) => {
   const access = prof.perm_overrides?.operations ?? (saved ? saved.operations ?? 'none' : SEES_OPERATIONS.includes(prof.role) ? 'view' : 'none')
   if (access === 'none' || (prof.hidden_pages ?? []).includes(PAGE)) return json({ error: 'You do not have access to vehicle tracking' }, 403)
 
-  const body = await req.json().catch(() => ({})) as { action?: string; branch?: string; fleet_no?: string; date?: string }
+  const body = await req.json().catch(() => ({})) as { action?: string; branch?: string; fleet_no?: string; dates?: string[] }
   const branch = String(body.branch ?? '')
   if (!branch || !(branch === prof.branch || (prof.extra_branches ?? []).includes(branch) || ALL_BRANCHES.includes(prof.role))) return json({ error: 'You do not have access to this branch' }, 403)
 
@@ -80,27 +82,59 @@ Deno.serve(async (req: Request) => {
     }
 
     if (body.action === 'track') {
-      const f = canonFleet(String(body.fleet_no ?? '')), date = String(body.date ?? '')
+      const f = canonFleet(String(body.fleet_no ?? '')), dates = Array.isArray(body.dates) ? body.dates.map(String) : []
       if (!register.has(f)) return json({ error: 'That vehicle is not in this branch' }, 404)
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || isNaN(Date.parse(date))) return json({ error: 'Choose a valid date' }, 400)
-      const win = opDayWindow(date, 2, 3, 24), now = new Date().toISOString()
-      if (win.fromIso > now) return json({ points: [] })
+      if (!dates.length || dates.length > 7 || dates.some((d) => !/^\d{4}-\d{2}-\d{2}$/.test(d) || isNaN(Date.parse(d)))) return json({ error: 'Choose between 1 and 7 valid dates' }, 400)
+      const now = new Date().toISOString(), name = register.get(f)!
       await geotab.authenticate()
-      let best: Awaited<ReturnType<typeof gpsOf>> = []
-      for (const d of (await allDevicesByFleet(geotab)).get(f) ?? []) {
-        const got = await gpsOf(geotab, d.id, win.fromIso, win.toIso < now ? win.toIso : now)
-        if (got.length > best.length) best = got
+      const [devices, zones, places, areas, rulesQ, excluded] = await Promise.all([
+        allDevicesByFleet(geotab), zonesOf(geotab), db.from('geo_places').select('*').eq('branch', branch), db.from('geo_areas').select('*').eq('branch', branch),
+        db.from('geo_trip_rules').select('*').eq('branch', branch).eq('active', true), db.from('geo_excluded_vehicles').select('fleet_no').eq('branch', branch),
+      ])
+      const bad = places.error ?? areas.error ?? rulesQ.error ?? excluded.error
+      if (bad) throw new Error(`Could not read the trip rules: ${bad.message}`)
+      const scope = buildScope((places.data ?? []) as PlaceDef[], zones, (areas.data ?? []) as never)
+      const all = (rulesQ.data ?? []) as Rule[]
+      const rules = (excluded.data ?? []).some((x: Row) => canonFleet(x.fleet_no) === f) ? strictRules(all) : all
+      const oneDay = async (date: string) => {
+        const win = opDayWindow(date, 2, 3, 24)
+        if (win.fromIso > now) return { date, points: [], runs: [] }
+        let best: Awaited<ReturnType<typeof gpsOf>> = []
+        for (const d of devices.get(f) ?? []) {
+          const got = await gpsOf(geotab, d.id, win.fromIso, win.toIso < now ? win.toIso : now)
+          if (got.length > best.length) best = got
+        }
+        const pts = best.filter((p) => !(p.latitude === 0 && p.longitude === 0))
+        const moves = joinStopOvers(movementsOf(name, visitsOf(pts, scope, 10, name)))
+        const atGate = detectRuns(moves, rules, 2)
+        // Enterprise runs go on past the gate to the mine; the whole way is one paid trip.
+        const runs = extendThroughGate(atGate, moves, (places.data ?? []) as PlaceDef[]).map((r, i) => {
+          if (r.from === atGate[i].from) return r
+          const before = moves.filter((m) => m.from === r.from && m.to === atGate[i].from && m.arrive <= r.depart).pop()
+          return before ? { ...r, depart: before.depart } : r
+        })
+        return {
+          date, points: pts.map((p) => [Date.parse(p.dateTime), +p.latitude.toFixed(6), +p.longitude.toFixed(6), Math.max(0, p.speed ?? 0)]),
+          runs: runs.map((r) => ({ depart: Date.parse(r.depart), arrive: Date.parse(r.arrive), type: r.trip_type, rule: r.rule_name })),
+        }
       }
-      return json({ points: best.filter((p) => !(p.latitude === 0 && p.longitude === 0)).map((p) => [Date.parse(p.dateTime), +p.latitude.toFixed(6), +p.longitude.toFixed(6), Math.max(0, p.speed ?? 0)]) })
+      const days: unknown[] = []
+      for (let i = 0; i < dates.length; i += 3) days.push(...await Promise.all(dates.slice(i, i + 3).map(oneDay)))
+      return json({ days })
     }
 
     if (body.action === 'places') {
-      const [places, areas, zones] = await Promise.all([
-        db.from('geo_places').select('place, zones').eq('branch', branch), db.from('geo_areas').select('name, points').eq('branch', branch), zonesOf(geotab),
-      ])
-      const outline = new Map<string, { lat: number; lng: number }[]>(zones.map((z) => [z.name, z.points.map((p) => ({ lat: p.y, lng: p.x }))]))
-      for (const a of (areas.data ?? []) as Row[]) if (a.points?.length > 2) outline.set(a.name, a.points)
-      return json({ places: ((places.data ?? []) as Row[]).flatMap((p) => ((p.zones ?? []) as string[]).filter((z) => outline.has(z)).map((z) => ({ name: p.place, points: outline.get(z) }))) })
+      const [places, zones] = await Promise.all([db.from('geo_places').select('place, kind, zones').eq('branch', branch), zonesOf(geotab)])
+      if (places.error) throw new Error(`Could not read places: ${places.error.message}`)
+      const kind = new Map<string, string>(((places.data ?? []) as Row[]).flatMap((p) => ((p.zones ?? []) as string[]).map((z) => [z, p.kind as string] as [string, string])))
+      const box = (ps: { x: number; y: number }[]) => { const x = ps.map((p) => p.x), y = ps.map((p) => p.y); return { x0: Math.min(...x), x1: Math.max(...x), y0: Math.min(...y), y1: Math.max(...y) } }
+      const home = zones.filter((z) => kind.has(z.name)).flatMap((z) => z.points)
+      if (!home.length) return json({ places: [] })
+      const h = box(home), PAD = 0.7, BIG = 0.09 // about 75 km around the branch; a zone over 10 km wide names nothing useful
+      return json({ places: zones.filter((z) => {
+        const b = box(z.points)
+        return b.x1 > h.x0 - PAD && b.x0 < h.x1 + PAD && b.y1 > h.y0 - PAD && b.y0 < h.y1 + PAD && b.x1 - b.x0 < BIG && b.y1 - b.y0 < BIG
+      }).map((z) => ({ name: z.name, kind: kind.get(z.name), points: z.points.map((p) => ({ lat: +p.y.toFixed(6), lng: +p.x.toFixed(6) })) })) })
     }
     return json({ error: 'Unknown action' }, 400)
   } catch (e) {

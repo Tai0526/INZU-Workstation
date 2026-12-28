@@ -1,6 +1,7 @@
 import type { BranchCode } from '@/lib/roles'
 import { isSupabaseConfigured, requireSupabase } from '@/lib/supabase/client'
-import { opDate, positionAt, type TrackPlace, type TrackPoint, type VehicleState } from './replay'
+import { opDate, positionAt, type TrackPlace, type VehicleState } from './replay'
+import type { TrackDay, TripRecord } from './trips'
 
 /**
  * Where Tracking gets its positions. Live site: the read-only `vehicle-track`
@@ -21,7 +22,7 @@ async function call<T>(body: Record<string, unknown>): Promise<T> {
   return data as T
 }
 
-const simDays = new Map<string, TrackPoint[]>()
+const simDays = new Map<string, TrackDay>()
 async function simDay(fleet: string, date: string) {
   const key = `${fleet}|${date}`
   if (!simDays.has(key)) simDays.set(key, (await import('./simulate')).simulateDay(fleet, date))
@@ -32,19 +33,43 @@ export async function fetchLive(branch: BranchCode, fleets: string[]): Promise<L
   if (!isSimulated) return (await call<{ vehicles: LiveVehicle[] }>({ action: 'live', branch })).vehicles
   const now = Date.now(), date = opDate(now)
   const all = await Promise.all(fleets.map(async (f) => {
-    const p = positionAt(await simDay(f, date), now)
+    const p = positionAt((await simDay(f, date)).points, now)
     return p && { fleet_no: f, t: now, ...p }
   }))
   return all.filter((v): v is LiveVehicle => !!v)
 }
 
-/** One vehicle's operating day (03:00 to 03:00), oldest first. */
-export async function fetchTrack(branch: BranchCode, fleet: string, date: string): Promise<TrackPoint[]> {
-  if (isSimulated) { const now = Date.now(); return (await simDay(fleet, date)).filter((p) => p.t <= now) }
-  const { points } = await call<{ points: [number, number, number, number][] }>({ action: 'track', branch, fleet_no: fleet, date })
-  return points.map(([t, lat, lng, kmh]) => ({ t, lat, lng, kmh }))
+/** Days already over don't change, so they are asked for once. */
+const past = new Map<string, TrackDay>()
+const CHUNK = 7
+
+/** One vehicle's operating days (each 03:00 to 03:00), in the order asked, points oldest first. */
+export async function fetchDays(branch: BranchCode, fleet: string, dates: string[]): Promise<TrackDay[]> {
+  const now = Date.now(), today = opDate(now)
+  if (isSimulated) return Promise.all(dates.map(async (d) => {
+    const day = await simDay(fleet, d)
+    return { date: d, points: day.points.filter((p) => p.t <= now), runs: day.runs.filter((r) => r.arrive <= now) }
+  }))
+  const key = (d: string) => `${branch}|${fleet}|${d}`
+  const got = new Map(dates.filter((d) => past.has(key(d))).map((d) => [d, past.get(key(d))!]))
+  const need = dates.filter((d) => !got.has(d))
+  for (let i = 0; i < need.length; i += CHUNK) {
+    const { days } = await call<{ days: { date: string; points: [number, number, number, number][]; runs: TrackDay['runs'] }[] }>({ action: 'track', branch, fleet_no: fleet, dates: need.slice(i, i + CHUNK) })
+    for (const d of days) {
+      const day: TrackDay = { date: d.date, runs: d.runs, points: d.points.map(([t, lat, lng, kmh]) => ({ t, lat, lng, kmh })) }
+      got.set(d.date, day)
+      if (d.date < today) past.set(key(d.date), day)
+    }
+  }
+  return dates.map((d) => got.get(d) ?? { date: d, points: [], runs: [] })
 }
 
+/** Invented log and plan rows to go with invented runs; null on the live site, where the real ones are used. */
+export async function sampleRecords(fleet: string, day: TrackDay): Promise<{ logs: TripRecord[]; plans: TripRecord[] } | null> {
+  return isSimulated ? (await import('./simulate')).simulateRecords(fleet, day) : null
+}
+
+/** GPS zones, by their Geotab names. */
 export async function fetchPlaces(branch: BranchCode): Promise<TrackPlace[]> {
   if (isSimulated) return (await import('./simulate')).SIM_PLACES
   return (await call<{ places: TrackPlace[] }>({ action: 'places', branch })).places

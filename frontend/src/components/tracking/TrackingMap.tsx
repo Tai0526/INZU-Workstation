@@ -18,13 +18,14 @@ function icon(v: MapVehicle): L.DivIcon {
 }
 
 /** The map: vehicles, their paths and named places. Leaflet owns the DOM; we feed it changes. */
-export default function TrackingMap({ vehicles, lines = [], dots = [], places, fitTo, fitKey, follow, onPick, className }: {
+export default function TrackingMap({ vehicles, lines = [], dots = [], places, fitTo, fitKey, follow, onPick, onPickDot, className }: {
   vehicles: MapVehicle[]; lines?: MapLine[]; dots?: MapDot[]; places: TrackPlace[]
   /** Zoom to these points whenever fitKey changes (not on every move). */
   fitTo: [number, number][]; fitKey: string
   /** Keep this vehicle in view. */
   follow?: string
   onPick?: (id: string) => void
+  onPickDot?: (key: string) => void
   className?: string
 }) {
   const el = useRef<HTMLDivElement>(null)
@@ -35,17 +36,30 @@ export default function TrackingMap({ vehicles, lines = [], dots = [], places, f
   const placeLayer = useRef<L.LayerGroup | null>(null)
   const pick = useRef(onPick)
   pick.current = onPick
+  const pickDot = useRef(onPickDot)
+  pickDot.current = onPickDot
 
   useEffect(() => {
     if (!el.current) return
-    const m = L.map(el.current, { preferCanvas: true, zoomSnap: 0.5 }).setView([-12.18, 25.48], 11)
+    const host = document.createElement('div')
+    host.style.height = '100%'
+    el.current.appendChild(host)
+    const m = L.map(host, { preferCanvas: true, zoomSnap: 0.5 }).setView([-12.18, 25.48], 11)
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap contributors' }).addTo(m)
     placeLayer.current = L.layerGroup().addTo(m)
     dotLayer.current = L.layerGroup().addTo(m)
     map.current = m
     const ro = new ResizeObserver(() => m.invalidateSize())
-    ro.observe(el.current)
-    return () => { ro.disconnect(); m.remove(); map.current = null; markers.current.clear(); drawn.current.clear() }
+    ro.observe(host)
+    return () => {
+      ro.disconnect()
+      host.remove()
+      const old = [...[...drawn.current.values()].map((d) => d.l), placeLayer.current!, dotLayer.current!]
+      map.current = null; markers.current.clear(); drawn.current.clear()
+      // Leaflet can have a canvas redraw waiting that remove() doesn't cancel. Let it run first,
+      // then take the lines off before the canvas they are drawn on.
+      requestAnimationFrame(() => { old.forEach((l) => l.remove()); m.remove() })
+    }
   }, [])
 
   useEffect(() => {
@@ -78,7 +92,7 @@ export default function TrackingMap({ vehicles, lines = [], dots = [], places, f
     const g = dotLayer.current
     if (!g) return
     g.clearLayers()
-    for (const d of dots) L.circleMarker([d.lat, d.lng], { radius: 6, color: '#fff', weight: 2, fillColor: d.color, fillOpacity: 1 }).bindTooltip(esc(d.label)).addTo(g)
+    for (const d of dots) L.circleMarker([d.lat, d.lng], { radius: 6, color: '#fff', weight: 2, fillColor: d.color, fillOpacity: 1 }).bindTooltip(esc(d.label)).on('click', () => pickDot.current?.(d.key)).addTo(g)
   }, [dots])
 
   useEffect(() => {
