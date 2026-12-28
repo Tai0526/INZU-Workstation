@@ -98,14 +98,23 @@ Deno.serve(async (req: Request) => {
       })
       if (error) return json({ error: error.message }, 400)
       const id = data.user!.id
-      // Apply the richer fields the trigger doesn't set.
-      await admin.from('profiles').update({
+      // The database starts every new account as a viewer, whatever the sign-up
+      // asks for. The real role is set here, after the administrator check above.
+      const { data: saved, error: profErr } = await admin.from('profiles').update({
+        role: body.role ?? 'viewer',
+        branch: body.branch ?? 'trident',
+        created_by: user.email ?? '',
         extra_branches: body.extra_branches ?? [],
         perm_overrides: body.perm_overrides ?? {},
         hidden_pages: body.hidden_pages ?? [],
         is_employee: !!body.is_employee,
         employee_id: body.employee_id ?? '',
-      }).eq('id', id)
+      }).eq('id', id).select('id')
+      if (profErr || !saved?.length) {
+        // Don't leave a half-made account behind with the wrong role.
+        await admin.auth.admin.deleteUser(id)
+        return json({ error: `Could not set up the account: ${profErr?.message ?? 'profile not found'}` }, 400)
+      }
       return json({ user_id: id, temp_password: pw })
     }
 
